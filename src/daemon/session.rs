@@ -451,7 +451,17 @@ mod tests {
             let mut input = String::new();
             for _ in 0..1 + rng.below(12) {
                 input.push_str(&random_sgr(&mut rng));
-                let text = ["ab", "X", " ", "中", "é", "zz z"][rng.below(6) as usize];
+                let text = [
+                    "ab",
+                    "X",
+                    " ",
+                    "中",
+                    "é",
+                    "zz z",
+                    " \u{301}",
+                    "a\u{200b}",
+                    " \u{200b}x",
+                ][rng.below(9) as usize];
                 input.push_str(text);
                 if rng.below(8) == 0 {
                     input.push_str("\r\n");

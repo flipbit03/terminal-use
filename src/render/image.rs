@@ -30,6 +30,11 @@ use crate::render::colors::color_to_rgba;
 use crate::render::fonts::{FaceKind, FontSet};
 use crate::render::screen::{Cell, ScreenSnapshot, UnderlineStyle};
 
+/// Largest image tu will allocate, in pixels: 128 Mpx = 512 MiB of RGBA. A
+/// total (not per-side) bound, so tall-but-thin grids (e.g. 80x1000 at the
+/// default size: 510x16801 px) still render.
+const MAX_IMAGE_PIXELS: f64 = 128.0 * 1024.0 * 1024.0;
+
 /// Foreground multiplier for dim/faint (SGR 2) cells — alacritty's `DIM_FACTOR`.
 pub const DIM_FACTOR: f32 = 0.66;
 
@@ -149,6 +154,51 @@ fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
         )
         .context("encode PNG screenshot")?;
     Ok(bytes)
+}
+
+/// `Err(reason)` when a `width x height` px image is too big to allocate.
+fn check_image_size(width_px: f64, height_px: f64) -> Result<(), String> {
+    if width_px > u32::MAX as f64 || height_px > u32::MAX as f64 {
+        return Err("too large".into());
+    }
+    if width_px * height_px > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "limit {} megapixels",
+            MAX_IMAGE_PIXELS / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(())
+}
+
+/// Largest glyph drawn, in cells per side: a glyph whose outline spans more
+/// (only from a hostile or broken font) is skipped, since rasterizing cost
+/// grows with its pixel area (a glyph scaled ~100x took minutes).
+const MAX_GLYPH_CELLS: f32 = 8.0;
+
+/// Whether every glyph of `cell` fits within [`MAX_GLYPH_CELLS`] cells.
+fn glyphs_fit(fonts: &FontSet, cell: &Cell, scale: PxScale, geo: &Geometry) -> bool {
+    let font = &fonts
+        .face(FaceKind::for_attrs(cell.attrs.bold, cell.attrs.italic))
+        .font;
+    text_fits(font, &cell.contents, scale, geo)
+}
+
+/// Whether every glyph of `text` in `font` fits within [`MAX_GLYPH_CELLS`]
+/// cells (used for cell contents and the mouse-cursor glyph alike).
+fn text_fits(font: &impl Font, text: &str, scale: PxScale, geo: &Geometry) -> bool {
+    let (max_w, max_h) = (
+        MAX_GLYPH_CELLS * geo.char_width,
+        MAX_GLYPH_CELLS * geo.line_height,
+    );
+    text.chars().all(|c| {
+        let glyph = font
+            .glyph_id(c)
+            .with_scale_and_position(scale, ab_glyph::point(0.0, geo.ascent));
+        font.outline_glyph(glyph).is_none_or(|g| {
+            let b = g.px_bounds();
+            b.width() <= max_w && b.height() <= max_h
+        })
+    })
 }
 
 /// Multiply each RGB channel by [`DIM_FACTOR`], rounding to nearest.
@@ -294,8 +344,42 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
         thickness: ((config.font_size / 14.0).round() as i32).max(1),
     };
 
-    let width = (screen.cols() as f32 * geo.char_width).ceil() as u32;
-    let height = (screen.rows() as f32 * geo.line_height).ceil() as u32;
+    // Fonts are validated when resolved, so a degenerate cell here means the
+    // font size itself is out of range for this grid.
+    // Sized in f32, exactly as v1.5.0 did (f64 rounds some sizes 1 px up,
+    // e.g. 40 rows x 21.6 px = 864 in f32 but 864.00002 -> 865 in f64);
+    // widened to f64 only for the limit checks below.
+    let width_px = (screen.cols() as f32 * geo.char_width).ceil() as f64;
+    let height_px = (screen.rows() as f32 * geo.line_height).ceil() as f64;
+    if !(geo.char_width.is_finite() && geo.char_width > 0.0 && geo.ascent.is_finite())
+        || !(width_px >= 1.0 && height_px >= 1.0)
+    {
+        return Err(anyhow!(
+            "font size {} px is too small to render a {}x{} screen",
+            config.font_size,
+            screen.cols(),
+            screen.rows()
+        ));
+    }
+    if !(width_px.is_finite() && height_px.is_finite()) {
+        return Err(anyhow!(
+            "font size {} px is too large to render a {}x{} screen",
+            config.font_size,
+            screen.cols(),
+            screen.rows()
+        ));
+    }
+    check_image_size(width_px, height_px).map_err(|limit| {
+        anyhow!(
+            "a {}x{} screen at font size {} px would make a {width_px}x{height_px} px image ({limit})",
+            screen.cols(),
+            screen.rows(),
+            config.font_size
+        )
+    })?;
+
+    let width = width_px as u32;
+    let height = height_px as u32;
     let mut image: RgbaImage = ImageBuffer::new(width, height);
     let full_rect = Rect::at(0, 0).of_size(width, height);
     draw_filled_rect_mut(&mut image, full_rect, Rgba([0, 0, 0, 255]));
@@ -333,7 +417,11 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
             let x0 = col_x(col_idx);
             let x1 = col_x(col_idx + 1);
 
-            if !cell.is_wide_continuation && !cell.contents.is_empty() && cell.contents != " " {
+            if !cell.is_wide_continuation
+                && !cell.contents.is_empty()
+                && cell.contents != " "
+                && glyphs_fit(fonts, cell, scale, &geo)
+            {
                 let face = fonts.face(FaceKind::for_attrs(cell.attrs.bold, cell.attrs.italic));
                 draw_text_mut(&mut image, fg, x0, top, scale, &face.font, &cell.contents);
                 if face.synthetic_bold {
@@ -395,8 +483,7 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
                 &mut image,
                 cur_col,
                 cur_row,
-                geo.char_width,
-                geo.line_height,
+                &geo,
                 scale,
                 regular,
                 config.mouse_held,
@@ -415,21 +502,19 @@ const MOUSE_CURSOR_HELD_FG: Rgba<u8> = Rgba([255, 255, 255, 255]);
 /// Paint the synthetic mouse cursor at the given cell as a triangle glyph
 /// (`△`). Idle = magenta `△` on the existing background; held =
 /// bright-white `△` on a filled magenta cell, so a held button is unmistakable.
-#[allow(clippy::too_many_arguments)]
 fn paint_mouse_cursor(
     image: &mut RgbaImage,
     cur_col: u16,
     cur_row: u16,
-    char_width: f32,
-    line_height: f32,
+    geo: &Geometry,
     scale: PxScale,
     font: &impl Font,
     held: bool,
 ) {
-    let x = (cur_col as f32 * char_width).round() as i32;
-    let y = (cur_row as f32 * line_height).round() as i32;
-    let w = char_width.ceil() as u32;
-    let h = line_height.ceil() as u32;
+    let x = (cur_col as f32 * geo.char_width).round() as i32;
+    let y = (cur_row as f32 * geo.line_height).round() as i32;
+    let w = geo.char_width.ceil() as u32;
+    let h = geo.line_height.ceil() as u32;
 
     let glyph_color = if held {
         // Magenta cell behind a bright-white glyph.
@@ -440,7 +525,10 @@ fn paint_mouse_cursor(
         MOUSE_CURSOR_RGBA
     };
 
-    draw_text_mut(image, glyph_color, x, y, scale, font, "△");
+    // The cursor glyph gets the same size guard as cell glyphs.
+    if text_fits(font, "△", scale, geo) {
+        draw_text_mut(image, glyph_color, x, y, scale, font, "△");
+    }
 }
 
 #[cfg(test)]
@@ -629,6 +717,122 @@ mod tests {
         assert!(colored);
         let white = (y0..y1).any(|y| img.get_pixel(x0 + 1, y).0 == [255, 255, 255, 255]);
         assert!(!white);
+    }
+
+    #[test]
+    fn out_of_range_font_sizes_are_errors_not_panics() {
+        // 1e-45 underflows the cell width to 0 (1e-30 still renders a 1x1 image).
+        let err = shot(2, 4, b"hi").font_size(1e-45).render().unwrap_err();
+        assert!(err.to_string().contains("too small"), "{err}");
+        let err = shot(40, 120, b"hi").font_size(1000.0).render().unwrap_err();
+        assert!(err.to_string().contains("120x40 screen"), "{err}");
+        assert!(err.to_string().contains("megapixels"), "{err}");
+        // Absurd sizes (no parser cap any more) hit the image limit cleanly.
+        let err = shot(2, 4, b"hi").font_size(1e9).render().unwrap_err();
+        assert!(err.to_string().contains("image"), "{err}");
+        // A big-but-sane size still renders.
+        assert!(shot(2, 4, b"hi").font_size(200.0).render().is_ok());
+    }
+
+    #[test]
+    fn image_size_matches_v1_5_0_rounding() {
+        // 120x40 at 18 px: line height 21.6 px. v1.5.0 (f32) made the image
+        // 864 px tall; an f64 computation rounds it up to 865 and leaves a
+        // 1 px uncovered bottom row.
+        let img = shot(40, 120, b"x").font_size(18.0).render().unwrap();
+        assert_eq!(img.height(), 864);
+    }
+
+    #[test]
+    fn tall_thin_screens_are_within_the_image_limit() {
+        // 80x1000 at the default 14 px is 510x16801 px (~8.6 Mpx): allowed,
+        // as on v1.4.1. Checked without allocating.
+        assert!(super::check_image_size(510.0, 16801.0).is_ok());
+        assert!(super::check_image_size(36364.0, 48000.0).is_err());
+        assert!(super::check_image_size(1.0, 5e9).is_err());
+    }
+
+    #[test]
+    fn oversized_glyphs_are_skipped() {
+        use crate::render::screen::Cell;
+        let fonts = FontSet::embedded();
+        let cell = Cell {
+            contents: "M".into(),
+            ..Cell::default()
+        };
+        let scale = ab_glyph::PxScale::from(14.0);
+        let geo = |cw: f32, lh: f32| super::Geometry {
+            char_width: cw,
+            line_height: lh,
+            ascent: 14.0,
+            thickness: 1,
+        };
+        // A normal 14 px cell fits; a glyph >8 cells across (here: cells
+        // shrunk to 0.1 px) is skipped.
+        assert!(super::glyphs_fit(&fonts, &cell, scale, &geo(8.4, 16.8)));
+        assert!(!super::glyphs_fit(&fonts, &cell, scale, &geo(0.1, 0.1)));
+    }
+
+    #[test]
+    fn hostile_kern_font_renders_instead_of_panicking() {
+        let font = crate::render::fonts::tests::hostile_kern_font();
+        let (fonts, _) = FontSet::resolve_bytes([Some(font), None, None, None]).unwrap();
+        let mut parser = crate::emu::Parser::new(1, 8, 0);
+        parser.process("e\u{301} cafe\u{301}".as_bytes());
+        let img = Screenshot::new(ScreenSnapshot::from_vt100(parser.screen()))
+            .fonts(fonts)
+            .render()
+            .unwrap();
+        assert!(img.pixels().any(|p| p.0 != BLACK));
+    }
+
+    /// JetBrains Mono shrunk so it passes every resolve-time check (M is
+    /// 0.5x the font size, line height 0.25 em) yet its outlines, still in
+    /// 1000-unit ems, render ~60x too big.
+    fn huge_glyph_font() -> Vec<u8> {
+        let font = crate::render::fonts::EMBEDDED_FOR_TESTS;
+        let mut out = font.to_vec();
+        let n = u16::from_be_bytes([font[4], font[5]]) as usize;
+        let off = |tag: &[u8; 4]| {
+            (0..n)
+                .map(|t| 12 + 16 * t)
+                .find(|&r| &font[r..r + 4] == tag)
+                .map(|r| u32::from_be_bytes(font[r + 8..r + 12].try_into().unwrap()) as usize)
+                .unwrap()
+        };
+        let (head, hhea, os2, hmtx) = (off(b"head"), off(b"hhea"), off(b"OS/2"), off(b"hmtx"));
+        out[head + 18..head + 20].copy_from_slice(&16u16.to_be_bytes()); // unitsPerEm
+        out[hhea + 4..hhea + 10].fill(0);
+        out[hhea + 4..hhea + 6].copy_from_slice(&4i16.to_be_bytes()); // ascender
+        out[os2 + 68..os2 + 78].fill(0);
+        out[os2 + 68..os2 + 70].copy_from_slice(&4i16.to_be_bytes()); // typo ascender
+        out[os2 + 74..os2 + 76].copy_from_slice(&4u16.to_be_bytes()); // win ascent
+        let long = u16::from_be_bytes([font[hhea + 34], font[hhea + 35]]) as usize;
+        for i in 0..long {
+            out[hmtx + 4 * i..hmtx + 4 * i + 2].copy_from_slice(&2u16.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn oversized_glyphs_and_cursor_are_skipped_when_rendering() {
+        let (fonts, _) =
+            FontSet::resolve_bytes([Some(huge_glyph_font()), None, None, None]).unwrap();
+        // Glyphs and cursor on the bottom row of a big grid: the huge outlines
+        // (side bearings ~250 px; the cursor's sits ~200 px above its
+        // baseline) grow up and right from there across the image, so
+        // drawing either would show.
+        let mut parser = crate::emu::Parser::new(16, 60, 0);
+        parser.process(format!("{}MM", "\r\n".repeat(15)).as_bytes());
+        let started = std::time::Instant::now();
+        let img = Screenshot::new(ScreenSnapshot::from_vt100(parser.screen()))
+            .fonts(fonts)
+            .mouse_cursor(3, 15, false)
+            .render()
+            .unwrap();
+        // Neither the cell glyphs nor the cursor glyph were drawn.
+        assert!(img.pixels().all(|p| p.0 == BLACK));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

@@ -114,7 +114,8 @@ enum Command {
         /// set. Each other style comes from its own flag, else from this file
         /// when it provides it (a variable font's weight/italic/slant axes, or
         /// a matching face in a collection), else is synthesized from it
-        /// (bold = glyph drawn twice 1px apart; italic stays upright).
+        /// (bold = glyph drawn twice 1px apart; italic stays upright). If the
+        /// face it supplies as Regular is italic, bold is its bold italic.
         /// Embedded faces are never mixed with a user --font.
         #[arg(long)]
         font: Option<String>,
@@ -278,7 +279,9 @@ fn parse_size(s: &str) -> Result<TermSize, String> {
     let rows = parts[1]
         .parse::<u16>()
         .map_err(|_| format!("Invalid rows: {:?}", parts[1]))?;
-    Ok(TermSize { cols, rows })
+    let size = TermSize { cols, rows };
+    size.validate()?;
+    Ok(size)
 }
 
 fn parse_env(s: &str) -> Result<(String, String), String> {
@@ -432,6 +435,15 @@ mod tests {
         let result =
             Cli::try_parse_from(["tu", "screenshot", "--png", "--stdout", "--font-size", "0"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn zero_sized_terminals_are_rejected() {
+        assert!(super::parse_size("0x5").is_err());
+        assert!(super::parse_size("5x0").is_err());
+        // 1 column: alacritty panics / hangs on wide characters.
+        assert!(super::parse_size("1x5").is_err());
+        assert!(super::parse_size("2x1").is_ok());
     }
 
     #[test]

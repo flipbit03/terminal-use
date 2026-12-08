@@ -311,8 +311,11 @@ fn cell_from_alac(c: &AlacCell) -> Cell {
 
     // A cell whose `c` is `' '` and which has no zero-width characters reads
     // as "empty" to the rest of tu (matches vt100's `cell.contents().is_empty()`
-    // behaviour). Encode that by emitting an empty string.
-    let mut contents = if c.c == ' ' && !flags.contains(AlacFlags::WIDE_CHAR) {
+    // behaviour). Encode that by emitting an empty string. With zero-width
+    // characters the base space is kept: re-emitting a bare mark would attach
+    // it to the previous cell and shift the rest of the row left by one.
+    let has_zerowidth = c.zerowidth().is_some_and(|zw| !zw.is_empty());
+    let mut contents = if c.c == ' ' && !flags.contains(AlacFlags::WIDE_CHAR) && !has_zerowidth {
         String::new()
     } else {
         let mut s = String::new();
@@ -491,14 +494,10 @@ impl<'a> Screen<'a> {
                 if cell.flags.contains(AlacFlags::WIDE_CHAR_SPACER) {
                     continue;
                 }
-                if cell.c == ' ' {
-                    buf.push(' ');
-                } else {
-                    buf.push(cell.c);
-                    if let Some(zw) = cell.zerowidth() {
-                        for ch in zw {
-                            buf.push(*ch);
-                        }
+                buf.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for ch in zw {
+                        buf.push(*ch);
                     }
                 }
             }
@@ -890,11 +889,49 @@ mod attr_tests {
     }
 
     #[test]
+    fn zero_width_mark_on_a_blank_cell_keeps_the_row_aligned() {
+        // `ab ` + combining acute on the space, then red `XY`: after the
+        // round trip `X` must still be in column 3 (it shifted to 2 when the
+        // base space was dropped).
+        for mark in ["\u{301}", "\u{200b}"] {
+            let original = parse(format!("ab {mark}\x1b[41mXY\x1b[0m|").as_bytes());
+            let blank = original.screen().cell(0, 2).unwrap();
+            assert_eq!(blank.contents(), format!(" {mark}"));
+            let mut reparsed = Parser::new(8, 80, 0);
+            reparsed.process(&original.screen().contents_formatted());
+            assert_eq!(style_grid(&original), style_grid(&reparsed), "{mark:?}");
+            let x = reparsed.screen().cell(0, 3).unwrap();
+            assert_eq!(x.contents(), "X");
+            assert_eq!(x.bgcolor(), Color::Idx(1));
+        }
+    }
+
+    #[test]
     fn contents_formatted_round_trips_every_style() {
         let original = parse(MATRIX);
         let bytes = original.screen().contents_formatted();
         let mut reparsed = Parser::new(8, 80, 0);
         reparsed.process(&bytes);
         assert_eq!(style_grid(&original), style_grid(&reparsed));
+    }
+}
+#[cfg(test)]
+mod min_size_tests {
+    use super::Parser;
+
+    /// The smallest size tu allows (2 columns) survives wide characters,
+    /// directly and after shrinking from a wider grid. (1 column panics or
+    /// hangs inside alacritty_terminal, which is why `TermSize::validate`
+    /// rejects it.)
+    #[test]
+    fn two_columns_survive_wide_characters() {
+        let min = crate::daemon::protocol::TermSize::MIN_COLS;
+        let mut p = Parser::new(3, min, 0);
+        p.process("中中a中🙂\r\n中".as_bytes());
+        let mut p = Parser::new(3, 10, 0);
+        p.process("中中中中中\r\n中".as_bytes());
+        p.screen_mut().set_size(3, min);
+        p.process("中x中".as_bytes());
+        assert_eq!(p.screen().size(), (3, min));
     }
 }

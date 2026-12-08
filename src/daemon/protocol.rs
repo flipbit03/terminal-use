@@ -7,6 +7,31 @@ pub struct TermSize {
     pub rows: u16,
 }
 
+impl TermSize {
+    /// Smallest usable terminal: alacritty_terminal panics when a wide
+    /// character is printed into a 1-column grid (grid/mod.rs:439, index out
+    /// of bounds) and loops forever when one is printed after resizing to 1
+    /// column; 0 rows or columns crash it outright.
+    pub const MIN_COLS: u16 = 2;
+    pub const MIN_ROWS: u16 = 1;
+
+    /// `Err(message)` when the size is below [`Self::MIN_COLS`] x
+    /// [`Self::MIN_ROWS`]. Checked by the CLI and again by the daemon, so a
+    /// protocol client can't bypass it.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cols < Self::MIN_COLS || self.rows < Self::MIN_ROWS {
+            return Err(format!(
+                "Invalid size {}x{}: at least {}x{} (columns x rows) is required",
+                self.cols,
+                self.rows,
+                Self::MIN_COLS,
+                Self::MIN_ROWS
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for TermSize {
     fn default() -> Self {
         Self {

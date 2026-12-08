@@ -280,23 +280,85 @@ impl ScreenMatch {
     }
 }
 
-/// Find every line-confined occurrence of `needle` in the rendered screen.
+/// One visible row as searchable text, plus the cell column each of its
+/// characters came from.
 ///
-/// `screen_rows` is one string per visible row (no trailing newline).
-pub fn find_text(screen_rows: &[String], needle: &str) -> Vec<ScreenMatch> {
+/// A cell can contribute more than one character (a base plus combining or
+/// other zero-width marks, e.g. `e` + U+0301), so a character's position in
+/// the text is not its column: matches are mapped back through `cols`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchRow {
+    pub text: String,
+    /// `cols[i]` is the column of the `i`-th char of `text`.
+    cols: Vec<u16>,
+}
+
+impl SearchRow {
+    /// A row where every char is its own cell (`"ab"` → columns 0, 1).
+    #[cfg(test)]
+    pub fn plain(text: &str) -> Self {
+        let mut row = Self::default();
+        for (col, ch) in text.chars().enumerate() {
+            row.push(col as u16, ch);
+        }
+        row
+    }
+
+    fn push(&mut self, col: u16, ch: char) {
+        self.text.push(ch);
+        self.cols.push(col);
+    }
+
+    /// The column of the char that starts at byte offset `byte`.
+    fn col_at(&self, byte: usize) -> u16 {
+        self.cols[self.text[..byte].chars().count()]
+    }
+
+    /// Columns `[start, end)` covered by the text bytes `[start, end)`:
+    /// from the first matched char's cell through the last one's.
+    fn span(&self, start: usize, end: usize) -> (u16, u16) {
+        let first = self.col_at(start);
+        let last_char = self.text[..end].chars().count() - 1;
+        (first, self.cols[last_char] + 1)
+    }
+}
+
+/// The visible screen as [`SearchRow`]s: each cell contributes its contents
+/// (base char plus any zero-width marks, all mapped to that cell's column),
+/// or a space when it is empty or the trailing half of a wide character.
+pub fn search_rows(screen: &crate::emu::Screen<'_>) -> Vec<SearchRow> {
+    let (rows, cols) = screen.size();
+    (0..rows)
+        .map(|r| {
+            let mut row = SearchRow::default();
+            for c in 0..cols {
+                match screen.cell(r, c) {
+                    Some(cell) if !cell.is_wide_continuation() && !cell.contents().is_empty() => {
+                        for ch in cell.contents().chars() {
+                            row.push(c, ch);
+                        }
+                    }
+                    _ => row.push(c, ' '),
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+/// Find every line-confined occurrence of `needle` in the rendered screen.
+pub fn find_text(screen_rows: &[SearchRow], needle: &str) -> Vec<ScreenMatch> {
     if needle.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (row_idx, line) in screen_rows.iter().enumerate() {
+    for (row_idx, row) in screen_rows.iter().enumerate() {
+        let line = &row.text;
         let mut search_from = 0usize;
         while let Some(byte_idx) = line[search_from..].find(needle) {
             let start_byte = search_from + byte_idx;
             let end_byte = start_byte + needle.len();
-            // Convert byte offset to char column. Visible cells map 1:1 to chars
-            // because vt100 emits each cell as one character.
-            let col_start = line[..start_byte].chars().count() as u16;
-            let col_end = line[..end_byte].chars().count() as u16;
+            let (col_start, col_end) = row.span(start_byte, end_byte);
             out.push(ScreenMatch {
                 row: row_idx as u16,
                 col_start,
@@ -308,14 +370,17 @@ pub fn find_text(screen_rows: &[String], needle: &str) -> Vec<ScreenMatch> {
     out
 }
 
-/// Find every regex match in the rendered screen, line by line.
-pub fn find_regex(screen_rows: &[String], pattern: &str) -> Result<Vec<ScreenMatch>> {
+/// Find every regex match in the rendered screen, line by line. Empty
+/// matches are skipped (they cover no cell to target).
+pub fn find_regex(screen_rows: &[SearchRow], pattern: &str) -> Result<Vec<ScreenMatch>> {
     let re = Regex::new(pattern).map_err(|e| anyhow!("invalid regex {pattern:?}: {e}"))?;
     let mut out = Vec::new();
-    for (row_idx, line) in screen_rows.iter().enumerate() {
-        for m in re.find_iter(line) {
-            let col_start = line[..m.start()].chars().count() as u16;
-            let col_end = line[..m.end()].chars().count() as u16;
+    for (row_idx, row) in screen_rows.iter().enumerate() {
+        for m in re.find_iter(&row.text) {
+            if m.is_empty() {
+                continue;
+            }
+            let (col_start, col_end) = row.span(m.start(), m.end());
             out.push(ScreenMatch {
                 row: row_idx as u16,
                 col_start,
@@ -513,11 +578,7 @@ mod tests {
 
     #[test]
     fn find_text_basic() {
-        let rows = vec![
-            "  Buy upgrade  ".to_string(),
-            "no match here".to_string(),
-            "  Buy upgrade".to_string(),
-        ];
+        let rows = plain(&["  Buy upgrade  ", "no match here", "  Buy upgrade"]);
         let hits = find_text(&rows, "Buy upgrade");
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].row, 0);
@@ -528,7 +589,7 @@ mod tests {
 
     #[test]
     fn find_text_overlapping_does_not_loop() {
-        let rows = vec!["aaaa".to_string()];
+        let rows = plain(&["aaaa"]);
         let hits = find_text(&rows, "aa");
         // Non-overlapping at byte offsets 0, 2.
         assert_eq!(hits.len(), 2);
@@ -536,20 +597,66 @@ mod tests {
 
     #[test]
     fn find_text_empty_needle_returns_empty() {
-        let rows = vec!["hello".to_string()];
+        let rows = plain(&["hello"]);
         assert!(find_text(&rows, "").is_empty());
     }
 
     #[test]
     fn find_regex_extracts_matches_per_line() {
-        let rows = vec![
-            "Buy 10 carrots".to_string(),
-            "Buy 250 turnips".to_string(),
-            "Sell 5".to_string(),
-        ];
+        let rows = plain(&["Buy 10 carrots", "Buy 250 turnips", "Sell 5"]);
         let hits = find_regex(&rows, r"Buy\s+\d+").unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].col_start, 0);
         assert_eq!(hits[1].row, 1);
+    }
+
+    fn plain(rows: &[&str]) -> Vec<SearchRow> {
+        rows.iter().map(|r| SearchRow::plain(r)).collect()
+    }
+
+    fn screen_rows(bytes: &str) -> Vec<SearchRow> {
+        let mut parser = crate::emu::Parser::new(2, 30, 0);
+        parser.process(bytes.as_bytes());
+        search_rows(&parser.screen())
+    }
+
+    #[test]
+    fn composed_characters_do_not_shift_targets() {
+        // "cafe\u{301}" occupies 4 cells; "Buy" then starts at column 5.
+        let rows = screen_rows("cafe\u{301} Buy");
+        let hits = find_text(&rows, "Buy");
+        assert_eq!((hits[0].col_start, hits[0].col_end), (5, 8));
+        // The composed char itself spans its one cell.
+        let hits = find_text(&rows, "e\u{301}");
+        assert_eq!((hits[0].col_start, hits[0].col_end), (3, 4));
+        let hits = find_regex(&rows, r"B\w+").unwrap();
+        assert_eq!((hits[0].col_start, hits[0].col_end), (5, 8));
+    }
+
+    #[test]
+    fn zero_width_mark_on_a_blank_cell_does_not_shift_targets() {
+        // "ab " with U+0301 on the blank cell (col 2), then "OK" at col 3.
+        for mark in ["\u{301}", "\u{200b}"] {
+            let rows = screen_rows(&format!("ab {mark}OK"));
+            let hits = find_text(&rows, "OK");
+            assert_eq!((hits[0].col_start, hits[0].col_end), (3, 5), "{mark:?}");
+            assert_eq!(hits[0].center(), (4, 0));
+        }
+    }
+
+    #[test]
+    fn wide_characters_keep_their_columns() {
+        // 中 fills columns 0-1; "OK" starts at column 2.
+        let rows = screen_rows("中OK");
+        let hits = find_text(&rows, "OK");
+        assert_eq!((hits[0].col_start, hits[0].col_end), (2, 4));
+        let hits = find_text(&rows, "中");
+        assert_eq!(hits[0].col_start, 0);
+    }
+
+    #[test]
+    fn empty_regex_matches_are_skipped() {
+        let rows = plain(&["abc"]);
+        assert!(find_regex(&rows, "x*").unwrap().is_empty());
     }
 }
