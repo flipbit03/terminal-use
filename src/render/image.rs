@@ -170,6 +170,31 @@ fn check_image_size(width_px: f64, height_px: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// Largest glyph drawn, in cells per side: a glyph whose outline spans more
+/// (only from a hostile or broken font) is skipped, since rasterizing cost
+/// grows with its pixel area (a glyph scaled ~100x took minutes).
+const MAX_GLYPH_CELLS: f32 = 8.0;
+
+/// Whether every glyph of `cell` fits within [`MAX_GLYPH_CELLS`] cells.
+fn glyphs_fit(fonts: &FontSet, cell: &Cell, scale: PxScale, geo: &Geometry) -> bool {
+    let font = &fonts
+        .face(FaceKind::for_attrs(cell.attrs.bold, cell.attrs.italic))
+        .font;
+    let (max_w, max_h) = (
+        MAX_GLYPH_CELLS * geo.char_width,
+        MAX_GLYPH_CELLS * geo.line_height,
+    );
+    cell.contents.chars().all(|c| {
+        let glyph = font
+            .glyph_id(c)
+            .with_scale_and_position(scale, ab_glyph::point(0.0, geo.ascent));
+        font.outline_glyph(glyph).is_none_or(|g| {
+            let b = g.px_bounds();
+            b.width() <= max_w && b.height() <= max_h
+        })
+    })
+}
+
 /// Multiply each RGB channel by [`DIM_FACTOR`], rounding to nearest.
 fn dim(c: Rgba<u8>) -> Rgba<u8> {
     let f = |v: u8| (v as f32 * DIM_FACTOR).round() as u8;
@@ -375,7 +400,11 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
             let x0 = col_x(col_idx);
             let x1 = col_x(col_idx + 1);
 
-            if !cell.is_wide_continuation && !cell.contents.is_empty() && cell.contents != " " {
+            if !cell.is_wide_continuation
+                && !cell.contents.is_empty()
+                && cell.contents != " "
+                && glyphs_fit(fonts, cell, scale, &geo)
+            {
                 let face = fonts.face(FaceKind::for_attrs(cell.attrs.bold, cell.attrs.italic));
                 draw_text_mut(&mut image, fg, x0, top, scale, &face.font, &cell.contents);
                 if face.synthetic_bold {
@@ -695,6 +724,27 @@ mod tests {
         assert!(super::check_image_size(510.0, 16801.0).is_ok());
         assert!(super::check_image_size(36364.0, 48000.0).is_err());
         assert!(super::check_image_size(1.0, 5e9).is_err());
+    }
+
+    #[test]
+    fn oversized_glyphs_are_skipped() {
+        use crate::render::screen::Cell;
+        let fonts = FontSet::embedded();
+        let cell = Cell {
+            contents: "M".into(),
+            ..Cell::default()
+        };
+        let scale = ab_glyph::PxScale::from(14.0);
+        let geo = |cw: f32, lh: f32| super::Geometry {
+            char_width: cw,
+            line_height: lh,
+            ascent: 14.0,
+            thickness: 1,
+        };
+        // A normal 14 px cell fits; a glyph >8 cells across (here: cells
+        // shrunk to 0.1 px) is skipped.
+        assert!(super::glyphs_fit(&fonts, &cell, scale, &geo(8.4, 16.8)));
+        assert!(!super::glyphs_fit(&fonts, &cell, scale, &geo(0.1, 0.1)));
     }
 
     #[test]

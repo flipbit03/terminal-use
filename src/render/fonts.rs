@@ -38,10 +38,78 @@ static EMBEDDED_BOLD_ITALIC: &[u8] = include_bytes!("fonts/JetBrainsMono-BoldIta
 /// usability check in [`FontSet::resolve`]).
 const MIN_M_ADVANCE: f32 = 0.05;
 const MAX_M_ADVANCE: f32 = 5.0;
+/// Bounds on a face's line height (ascent - descent) in ems.
+const MIN_HEIGHT_EM: f32 = 0.2;
+const MAX_HEIGHT_EM: f32 = 5.0;
 
 /// Relative difference in `M` advance beyond which an override face gets a
 /// stderr warning (it will overflow or underfill the cell grid).
 const ADVANCE_WARN_RATIO: f32 = 0.05;
+
+/// A font with kerning disabled. A terminal cell never kerns: its contents
+/// are one base character plus combining marks, each placed by advance. It
+/// also keeps imageproc 0.27 from panicking (`assert!(w >= 0.0)`) when a
+/// font's kern table has a large negative value between a base and a mark.
+#[derive(Clone)]
+pub struct NoKern<F>(pub F);
+
+impl<F: Font> Font for NoKern<F> {
+    fn units_per_em(&self) -> Option<f32> {
+        self.0.units_per_em()
+    }
+    fn ascent_unscaled(&self) -> f32 {
+        self.0.ascent_unscaled()
+    }
+    fn descent_unscaled(&self) -> f32 {
+        self.0.descent_unscaled()
+    }
+    fn line_gap_unscaled(&self) -> f32 {
+        self.0.line_gap_unscaled()
+    }
+    fn italic_angle(&self) -> f32 {
+        self.0.italic_angle()
+    }
+    fn glyph_id(&self, c: char) -> ab_glyph::GlyphId {
+        self.0.glyph_id(c)
+    }
+    fn h_advance_unscaled(&self, id: ab_glyph::GlyphId) -> f32 {
+        self.0.h_advance_unscaled(id)
+    }
+    fn h_side_bearing_unscaled(&self, id: ab_glyph::GlyphId) -> f32 {
+        self.0.h_side_bearing_unscaled(id)
+    }
+    fn v_advance_unscaled(&self, id: ab_glyph::GlyphId) -> f32 {
+        self.0.v_advance_unscaled(id)
+    }
+    fn v_side_bearing_unscaled(&self, id: ab_glyph::GlyphId) -> f32 {
+        self.0.v_side_bearing_unscaled(id)
+    }
+    fn kern_unscaled(&self, _first: ab_glyph::GlyphId, _second: ab_glyph::GlyphId) -> f32 {
+        0.0
+    }
+    fn outline(&self, id: ab_glyph::GlyphId) -> Option<ab_glyph::Outline> {
+        self.0.outline(id)
+    }
+    fn glyph_count(&self) -> usize {
+        self.0.glyph_count()
+    }
+    fn codepoint_ids(&self) -> ab_glyph::CodepointIdIter<'_> {
+        self.0.codepoint_ids()
+    }
+    fn glyph_raster_image2(
+        &self,
+        id: ab_glyph::GlyphId,
+        pixel_size: u16,
+    ) -> Option<ab_glyph::v2::GlyphImage<'_>> {
+        self.0.glyph_raster_image2(id, pixel_size)
+    }
+    fn glyph_svg_image(&self, id: ab_glyph::GlyphId) -> Option<ab_glyph::GlyphSvg<'_>> {
+        self.0.glyph_svg_image(id)
+    }
+    fn font_data(&self) -> &[u8] {
+        self.0.font_data()
+    }
+}
 
 /// One of the four faces a cell can be drawn with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,8 +320,10 @@ impl FontSet {
             } else {
                 // Step 3: no --font at all → embedded JetBrains Mono.
                 Some(Face {
-                    font: FontArc::try_from_slice(kind.embedded_bytes())
-                        .map_err(|e| anyhow!("parse embedded font: {e}"))?,
+                    font: FontArc::new(NoKern(
+                        FontRef::try_from_slice(kind.embedded_bytes())
+                            .map_err(|e| anyhow!("parse embedded font: {e}"))?,
+                    )),
                     synthetic_bold: false,
                     source: FaceSource::Embedded,
                     variation: Vec::new(),
@@ -303,9 +373,15 @@ impl FontSet {
             // real monospace fonts. Outside [0.05, 5] the vertical metrics are
             // degenerate (e.g. a 1-unit line height scales glyphs ~1000x:
             // minutes of rasterizing and hundreds of MB for one screenshot).
+            // And the line height must be a sane fraction of the em (real
+            // fonts: ~1.0-1.5): glyph outlines are drawn in em units, so
+            // shrinking the line height *and* every advance together passes
+            // the advance check yet still scales glyphs ~100x.
             let adv = m_advance_em(&face.font);
             let height = face.font.height_unscaled();
-            let sane = (MIN_M_ADVANCE..=MAX_M_ADVANCE).contains(&adv);
+            let height_em = height / face.font.units_per_em().unwrap_or(f32::NAN);
+            let sane = (MIN_M_ADVANCE..=MAX_M_ADVANCE).contains(&adv)
+                && (MIN_HEIGHT_EM..=MAX_HEIGHT_EM).contains(&height_em);
             if !(sane && height.is_finite() && height > 0.0) {
                 let label = match face.source {
                     FaceSource::Embedded => "embedded font".to_string(),
@@ -485,7 +561,7 @@ impl Plan {
             font.set_variation(tag, *value);
         }
         Ok(Face {
-            font: FontArc::new(font),
+            font: FontArc::new(NoKern(font)),
             synthetic_bold: false,
             source,
             variation: self.variation,
@@ -600,6 +676,11 @@ fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
         if n > MAX_COLLECTION_FACES {
             bail!("parse font data: font collection lists {n} faces; at most {MAX_COLLECTION_FACES} are supported");
         }
+        // Parse every face once; both ranking passes below reuse them.
+        let faces: Vec<(u32, ttf_parser::Face<'_>)> = (0..n)
+            // A face that fails to parse can't match; skip it.
+            .filter_map(|i| ttf_parser::Face::parse(bytes, i).ok().map(|f| (i, f)))
+            .collect();
         // Other styles stay in the family of the face chosen for Regular:
         // in a collection mixing families (Sans + Sans Mono, or Noto CJK's
         // proportional and Mono families), a bold from another family would
@@ -607,42 +688,14 @@ fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
         let family = if kind == FaceKind::Regular {
             None
         } else {
-            let regular = plan_for_style(bytes, FaceKind::Regular)?;
-            ttf_parser::Face::parse(bytes, regular.collection_index)
-                .ok()
-                .and_then(|f| family_name(&f))
+            rank_faces(&faces, FaceKind::Regular, None).and_then(|(_, i)| {
+                faces
+                    .iter()
+                    .find(|(j, _)| *j == i)
+                    .and_then(|(_, f)| family_name(f))
+            })
         };
-        // Rank each face: tier 0 an exact OS/2 bold/italic match, tier 1 a
-        // variable face whose axes can produce the style, tier 2 anything
-        // (the fallback when nothing provides it). Within a tier: monospace
-        // first (a CJK collection often lists its proportional family
-        // first), then the closest weight class to 400/700 (a multi-weight
-        // collection has Thin/Light/Medium faces whose bold bit is clear too).
-        let target = if kind.is_bold() { 700 } else { 400 };
-        let mut best: Option<((u8, u8, i32), u32)> = None;
-        for i in 0..n {
-            // A face that fails to parse can't match; keep looking.
-            let Ok(face) = ttf_parser::Face::parse(bytes, i) else {
-                continue;
-            };
-            let same_family = match (&family, family_name(&face)) {
-                (Some(want), Some(have)) => *want == have,
-                _ => true,
-            };
-            let tier = if same_family && os2_matches(&face, kind) {
-                0
-            } else if same_family && plan_face(&face, i, kind).provides {
-                1
-            } else {
-                2
-            };
-            let proportional = u8::from(!is_monospace(&face));
-            let dist = (face.weight().to_number() as i32 - target).abs();
-            let rank = (tier, proportional, dist);
-            if best.is_none_or(|(b, _)| rank < b) {
-                best = Some((rank, i));
-            }
-        }
+        let best = rank_faces(&faces, kind, family.as_deref());
         let Some(((tier, _, _), index)) = best else {
             bail!("parse font data: no face in the collection parses");
         };
@@ -679,17 +732,61 @@ fn is_monospace(face: &ttf_parser::Face<'_>) -> bool {
 /// Most faces in a collection tu will probe (real ones have tens).
 const MAX_COLLECTION_FACES: u32 = 4096;
 
+/// Most name records scanned per face when looking up its family.
+const MAX_NAME_RECORDS: usize = 1024;
+
 /// The face's family: the typographic family (name ID 16) when present,
 /// else the legacy family (name ID 1).
 fn family_name(face: &ttf_parser::Face<'_>) -> Option<String> {
+    // Real name tables have tens to a few hundred records; a hostile one can
+    // have 65535 per face, so scan a bounded prefix.
     let names = face.names();
     let find = |id: u16| {
         names
             .into_iter()
+            .take(MAX_NAME_RECORDS)
             .filter(|n| n.name_id == id)
             .find_map(|n| n.to_string())
     };
     find(ttf_parser::name_id::TYPOGRAPHIC_FAMILY).or_else(|| find(ttf_parser::name_id::FAMILY))
+}
+
+/// Rank a collection's parsed faces for `kind` and return the best
+/// `((tier, proportional, weight distance), index)`: tier 0 an exact OS/2
+/// bold/italic match, tier 1 a variable face whose axes can produce the
+/// style, tier 2 anything (the fallback when nothing provides it); tiers 0
+/// and 1 only within `family` when given. Within a tier: monospace first (a
+/// CJK collection often lists its proportional family first), then the
+/// closest weight class to 400/700 (a multi-weight collection has
+/// Thin/Light/Medium faces whose bold bit is clear too).
+fn rank_faces(
+    faces: &[(u32, ttf_parser::Face<'_>)],
+    kind: FaceKind,
+    family: Option<&str>,
+) -> Option<((u8, u8, i32), u32)> {
+    let target = if kind.is_bold() { 700 } else { 400 };
+    let mut best: Option<((u8, u8, i32), u32)> = None;
+    for (i, face) in faces {
+        // Family is only looked up when filtering (name tables can be big).
+        let same_family = match family {
+            Some(want) => family_name(face).is_none_or(|have| have == want),
+            None => true,
+        };
+        let tier = if same_family && os2_matches(face, kind) {
+            0
+        } else if same_family && plan_face(face, *i, kind).provides {
+            1
+        } else {
+            2
+        };
+        let proportional = u8::from(!is_monospace(face));
+        let dist = (face.weight().to_number() as i32 - target).abs();
+        let rank = (tier, proportional, dist);
+        if best.is_none_or(|(b, _)| rank < b) {
+            best = Some((rank, *i));
+        }
+    }
+    best
 }
 
 /// The face's OS/2 bold and italic-or-oblique bits match `kind` exactly.
@@ -1560,6 +1657,57 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("at most 4096 are supported"), "{err}");
+    }
+
+    #[test]
+    fn faces_never_kern() {
+        // Embedded and user faces alike: a cell never kerns (and a hostile
+        // negative kern can't trip imageproc's layout assert).
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/render/fonts/JetBrainsMono-Regular.ttf"
+        );
+        for set in [
+            FontSet::embedded(),
+            FontSet::resolve(&FontPaths {
+                regular: Some(path.into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .0,
+        ] {
+            for kind in FaceKind::ALL {
+                let f = &set.face(kind).font;
+                let (a, b) = (f.glyph_id('A'), f.glyph_id('V'));
+                assert_eq!(f.kern_unscaled(a, b), 0.0, "{kind:?}");
+            }
+        }
+    }
+
+    /// A copy of a single-face font whose line height and every advance are
+    /// shrunk together (passes the advance check, not the em check).
+    fn with_scaled_down_metrics(font: &[u8]) -> Vec<u8> {
+        let mut out = with_zero_vertical_metrics(font);
+        let hhea = table_offset(font, b"hhea");
+        out[hhea + 4..hhea + 6].copy_from_slice(&10i16.to_be_bytes());
+        let os2 = table_offset(font, b"OS/2");
+        out[os2 + 68..os2 + 70].copy_from_slice(&10i16.to_be_bytes());
+        out[os2 + 74..os2 + 76].copy_from_slice(&10u16.to_be_bytes());
+        let long_metrics = u16::from_be_bytes([font[hhea + 34], font[hhea + 35]]) as usize;
+        let hmtx = table_offset(font, b"hmtx");
+        for i in 0..long_metrics {
+            out[hmtx + 4 * i..hmtx + 4 * i + 2].copy_from_slice(&5u16.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn line_height_far_below_the_em_is_rejected() {
+        let tiny = with_scaled_down_metrics(EMBEDDED_REGULAR);
+        let err = FontSet::resolve_bytes(files(Some(tiny), None, None, None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("--font: font has no usable"), "{err}");
     }
 
     #[test]
