@@ -294,6 +294,12 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
         thickness: ((config.font_size / 14.0).round() as i32).max(1),
     };
 
+    if !(geo.char_width.is_finite() && geo.char_width > 0.0 && geo.ascent.is_finite()) {
+        return Err(anyhow!(
+            "font has no usable advance width or line height to size cells with"
+        ));
+    }
+
     let width = (screen.cols() as f32 * geo.char_width).ceil() as u32;
     let height = (screen.rows() as f32 * geo.line_height).ceil() as u32;
     let mut image: RgbaImage = ImageBuffer::new(width, height);

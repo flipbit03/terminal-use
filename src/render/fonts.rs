@@ -23,7 +23,7 @@
 
 use std::path::Path;
 
-use ab_glyph::{Font, FontArc, FontVec, VariableFont};
+use ab_glyph::{Font, FontArc, FontRef, VariableFont};
 use anyhow::{anyhow, bail, Context, Result};
 
 static EMBEDDED_REGULAR: &[u8] = include_bytes!("fonts/JetBrainsMono-Regular.ttf");
@@ -68,6 +68,11 @@ impl FaceKind {
 
     pub fn is_italic(self) -> bool {
         matches!(self, FaceKind::Italic | FaceKind::BoldItalic)
+    }
+
+    /// The same weight, italic.
+    pub fn with_italic(self) -> Self {
+        FaceKind::for_attrs(self.is_bold(), true)
     }
 
     /// The CLI flag that overrides this face.
@@ -192,11 +197,17 @@ impl FontSet {
     /// [`FontSet::resolve`] over already-read font files (indexed like
     /// [`FaceKind::ALL`]). Errors name the flag whose file failed to parse.
     pub fn resolve_bytes(files: [Option<Vec<u8>>; 4]) -> Result<(Self, Vec<String>)> {
-        let regular_file = files[FaceKind::Regular.index()].as_deref();
+        // Each file's bytes are kept once for the life of the process and
+        // every face from it borrows them (a `tu screenshot` resolves fonts
+        // once, then exits): a big multi-style .ttc costs its size once, not
+        // once per resolved face.
+        let files: [Option<&'static [u8]>; 4] =
+            files.map(|f| f.map(|v| &*Box::leak(v.into_boxed_slice())));
+        let regular_file = files[FaceKind::Regular.index()];
         let mut slots: [Option<Face>; 4] = Default::default();
 
         for kind in FaceKind::ALL {
-            let face = if let Some(bytes) = files[kind.index()].as_deref() {
+            let face = if let Some(bytes) = files[kind.index()] {
                 // Step 1: explicit flag (for Regular: `--font` itself).
                 let flag = kind.flag();
                 let plan = plan_for_style(bytes, kind).map_err(|e| anyhow!("{flag}: {e}"))?;
@@ -251,6 +262,18 @@ impl FontSet {
 
         let faces = slots.map(|f| f.expect("every face resolved"));
         let set = FontSet { faces };
+        // The regular face sizes the cell grid; a font without a usable `M`
+        // advance or line height would make every cell 0 (or NaN) px wide.
+        let adv = m_advance_em(&set.regular().font);
+        let height = set.regular().font.height_unscaled();
+        if !(adv.is_finite() && adv > 0.0 && height.is_finite() && height > 0.0) {
+            let label = if regular_file.is_some() {
+                "--font"
+            } else {
+                "embedded font"
+            };
+            bail!("{label}: font has no usable advance width or line height to size cells with");
+        }
         let warnings = set.advance_warnings(regular_file.is_some());
         Ok((set, warnings))
     }
@@ -260,17 +283,28 @@ impl FontSet {
     /// `--font-bold` files (variable families ship italics as a separate
     /// `Italic[wght]` file). Consulted whether or not `--font` is set, so
     /// `--font-italic X[wght]` alone also yields X's real bold-italic.
-    fn from_other_file(files: &[Option<Vec<u8>>; 4], kind: FaceKind) -> Result<Option<Face>> {
+    fn from_other_file(files: &[Option<&'static [u8]>; 4], kind: FaceKind) -> Result<Option<Face>> {
         let mut candidates = vec![FaceKind::Regular];
         if kind == FaceKind::BoldItalic {
             candidates.extend([FaceKind::Italic, FaceKind::Bold]);
         }
         for from in candidates {
-            let Some(bytes) = files[from.index()].as_deref() else {
+            let Some(bytes) = files[from.index()] else {
                 continue;
             };
             let flag = from.flag();
-            let plan = plan_for_style(bytes, kind).map_err(|e| anyhow!("{flag}: {e}"))?;
+            let mut plan = plan_for_style(bytes, kind).map_err(|e| anyhow!("{flag}: {e}"))?;
+            if !plan.provides
+                && from == FaceKind::Regular
+                && !kind.is_italic()
+                && file_is_italic(bytes)
+            {
+                // The --font file is itself italic (e.g. `X-Italic[wght]`), so
+                // the whole set has an italic baseline: bold is that file at
+                // bold weight, not a synthetic bold of it.
+                plan = plan_for_style(bytes, kind.with_italic())
+                    .map_err(|e| anyhow!("{flag}: {e}"))?;
+            }
             if plan.provides {
                 let source = if from == FaceKind::Regular {
                     FaceSource::FromRegularFile
@@ -313,8 +347,8 @@ impl FontSet {
                     _ => kind.flag().to_string(),
                 };
                 out.push(format!(
-                    "tu: warning: {label} advance width differs from {base_label} by {}%; glyphs may overflow or underfill cells",
-                    (diff * 100.0).round() as u32
+                    "tu: warning: {label} advance width differs from {base_label} by {:.1}%; glyphs may overflow or underfill cells",
+                    diff * 100.0
                 ));
             }
         }
@@ -356,9 +390,10 @@ struct Plan {
 }
 
 impl Plan {
-    /// Build the face: the one place a font file's bytes are copied.
-    fn build(self, bytes: &[u8], source: FaceSource) -> Result<Face> {
-        let mut font = FontVec::try_from_vec_and_index(bytes.to_vec(), self.collection_index)
+    /// Build the face over the file's shared bytes (no copy: every face
+    /// from one file borrows the same buffer).
+    fn build(self, bytes: &'static [u8], source: FaceSource) -> Result<Face> {
+        let mut font = FontRef::try_from_slice_and_index(bytes, self.collection_index)
             .map_err(|e| anyhow!("parse font data: {e}"))?;
         for (tag, value) in &self.variation {
             font.set_variation(tag, *value);
@@ -454,10 +489,11 @@ fn is_variable(axes: &[Axis]) -> bool {
         .any(|a| matches!(&a.tag, b"wght" | b"ital" | b"slnt"))
 }
 
-/// Load `bytes` for target style `kind` (variable faces *inside* a
-/// collection are used at their default instance; their axes aren't set):
+/// Plan loading `bytes` for target style `kind`:
 /// - collection → the face whose OS/2 bold and italic-or-oblique bits match
-///   `kind` exactly, else index 0;
+///   `kind` exactly (closest weight class), else a variable face whose axes
+///   can produce it, else index 0; the chosen face is then planned like a
+///   single file;
 /// - variable font → axes set per [`variation_coords`];
 /// - plain file → as is.
 fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
@@ -470,33 +506,59 @@ fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
         if n == 0 || n as usize > room {
             bail!("parse font data: font collection header claims {n} faces but the file holds at most {room}");
         }
-        // Among faces whose bold/italic bits match, prefer the weight class
-        // closest to 400 (regular styles) or 700 (bold styles): a
-        // multi-weight collection has Thin/Light/Medium faces whose bold bit
-        // is clear too.
+        // Rank each face: an exact OS/2 bold/italic match first (closest
+        // weight class to 400/700 wins: a multi-weight collection has
+        // Thin/Light/Medium faces whose bold bit is clear too), then a
+        // variable face whose axes can produce the style.
         let target = if kind.is_bold() { 700 } else { 400 };
-        let mut chosen: Option<(u32, i32)> = None;
+        let mut best: Option<((u8, i32), u32)> = None;
         for i in 0..n {
             // A face that fails to parse can't match; keep looking.
             let Ok(face) = ttf_parser::Face::parse(bytes, i) else {
                 continue;
             };
-            let italic = face.is_italic() || face.is_oblique();
-            if face.is_bold() == kind.is_bold() && italic == kind.is_italic() {
-                let dist = (face.weight().to_number() as i32 - target).abs();
-                if chosen.is_none_or(|(_, best)| dist < best) {
-                    chosen = Some((i, dist));
+            let rank = if os2_matches(&face, kind) {
+                Some((0, (face.weight().to_number() as i32 - target).abs()))
+            } else if plan_face(&face, i, kind).provides {
+                Some((1, 0))
+            } else {
+                None
+            };
+            if let Some(r) = rank {
+                if best.is_none_or(|(b, _)| r < b) {
+                    best = Some((r, i));
                 }
             }
         }
-        return Ok(Plan {
-            provides: chosen.is_some(),
-            variation: Vec::new(),
-            collection_index: chosen.map_or(0, |(i, _)| i),
-        });
+        let index = best.map_or(0, |(_, i)| i);
+        let face = ttf_parser::Face::parse(bytes, index)
+            .map_err(|e| anyhow!("parse font data (collection face {index}): {e}"))?;
+        let mut plan = plan_face(&face, index, kind);
+        // An exact OS/2 match provides the style even without axes.
+        plan.provides = best.is_some();
+        return Ok(plan);
     }
 
     let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| anyhow!("parse font data: {e}"))?;
+    let mut plan = plan_face(&face, 0, kind);
+    if plan.variation.is_empty() {
+        // A plain single-face file never provides another style on its own;
+        // under its own flag it is used regardless (step 1).
+        plan.provides = kind == FaceKind::Regular;
+    }
+    Ok(plan)
+}
+
+/// The face's OS/2 bold and italic-or-oblique bits match `kind` exactly.
+fn os2_matches(face: &ttf_parser::Face<'_>, kind: FaceKind) -> bool {
+    let italic = face.is_italic() || face.is_oblique();
+    face.is_bold() == kind.is_bold() && italic == kind.is_italic()
+}
+
+/// Plan one face (of a plain file or a collection) for `kind`: variable
+/// faces get coordinates per [`variation_coords`] and provide what their
+/// axes can produce; static faces provide what their OS/2 bits say.
+fn plan_face(face: &ttf_parser::Face<'_>, index: u32, kind: FaceKind) -> Plan {
     let axes: Vec<Axis> = face
         .variation_axes()
         .into_iter()
@@ -507,24 +569,26 @@ fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
             max: a.max_value,
         })
         .collect();
-
     if is_variable(&axes) {
         let face_italic = face.is_italic() || face.is_oblique();
         let (coords, provides) = variation_coords(&axes, kind, face_italic);
-        return Ok(Plan {
+        Plan {
             provides,
             variation: coords,
-            collection_index: 0,
-        });
+            collection_index: index,
+        }
+    } else {
+        Plan {
+            provides: os2_matches(face, kind),
+            variation: Vec::new(),
+            collection_index: index,
+        }
     }
+}
 
-    Ok(Plan {
-        // A plain single-face file never provides another style on its own;
-        // under its own flag it is used regardless (step 1).
-        provides: kind == FaceKind::Regular,
-        variation: Vec::new(),
-        collection_index: 0,
-    })
+/// Whether the file's first face is flagged italic/oblique (OS/2).
+fn file_is_italic(bytes: &[u8]) -> bool {
+    ttf_parser::Face::parse(bytes, 0).is_ok_and(|f| f.is_italic() || f.is_oblique())
 }
 
 #[cfg(test)]
@@ -1051,6 +1115,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn variable_face_inside_a_collection_gets_its_axes() {
+        let ttc = build_ttc(&[VARIABLE_FIXTURE]);
+        let (set, _) = FontSet::resolve_bytes(files(Some(ttc), None, None, None)).unwrap();
+        assert_eq!(set.regular().variation, vec![(*b"wght", 400.0)]);
+        let bold = set.face(FaceKind::Bold);
+        assert_eq!(bold.source, FaceSource::FromRegularFile);
+        assert!(!bold.synthetic_bold);
+        assert_eq!(bold.variation, vec![(*b"wght", 700.0)]);
+        assert!(ink(&bold.font, 'M') > ink(&set.regular().font, 'M'));
+        // Same rendering as the plain variable file.
+        let (plain, _) =
+            FontSet::resolve_bytes(files(Some(VARIABLE_FIXTURE.to_vec()), None, None, None))
+                .unwrap();
+        assert!(same_font(&bold.font, &plain.face(FaceKind::Bold).font));
+    }
+
+    #[test]
+    fn italic_variable_file_as_font_gets_real_bold() {
+        let (set, _) = FontSet::resolve_bytes(files(
+            Some(VARIABLE_ITALIC_FIXTURE.to_vec()),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let bold = set.face(FaceKind::Bold);
+        assert_eq!(bold.source, FaceSource::FromRegularFile);
+        assert!(!bold.synthetic_bold, "weight 700 of the italic file");
+        assert_eq!(bold.variation, vec![(*b"wght", 700.0)]);
+        // ...and consistent with BoldItalic from the same file.
+        let bi = set.face(FaceKind::BoldItalic);
+        assert!(!bi.synthetic_bold);
+        assert!(same_font(&bold.font, &bi.font));
+    }
+
+    #[test]
+    fn font_without_usable_advance_is_an_error_not_a_panic() {
+        let zero = with_m_advance_scaled(EMBEDDED_REGULAR, 0.0);
+        let err = FontSet::resolve_bytes(files(Some(zero), None, None, None))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("--font: font has no usable advance width"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn warning_reports_the_exact_percentage() {
+        let (_, warnings) = FontSet::resolve_bytes(files(
+            Some(all(FaceKind::Regular)),
+            Some(with_m_advance_scaled(EMBEDDED_BOLD, 1.054)),
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // 600 units * 1.054 = 632 (rounded): 5.33%, shown as 5.3% -- not "5%".
+        assert!(warnings[0].contains("by 5.3%"), "{}", warnings[0]);
+    }
+
+    #[test]
     fn unparsable_collection_face_is_skipped_not_fatal() {
         let mut ttc = build_ttc(&[EMBEDDED_REGULAR, EMBEDDED_BOLD]);
         // Corrupt the second face's sfnt version tag: ttf-parser rejects it.
@@ -1077,7 +1203,7 @@ pub(crate) mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0]
-                .starts_with("tu: warning: --font-bold advance width differs from --font by 50%"),
+                .starts_with("tu: warning: --font-bold advance width differs from --font by 50.0%"),
             "{}",
             warnings[0]
         );
