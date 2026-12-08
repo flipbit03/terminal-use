@@ -915,3 +915,23 @@ mod attr_tests {
         assert_eq!(style_grid(&original), style_grid(&reparsed));
     }
 }
+#[cfg(test)]
+mod min_size_tests {
+    use super::Parser;
+
+    /// The smallest size tu allows (2 columns) survives wide characters,
+    /// directly and after shrinking from a wider grid. (1 column panics or
+    /// hangs inside alacritty_terminal, which is why `TermSize::validate`
+    /// rejects it.)
+    #[test]
+    fn two_columns_survive_wide_characters() {
+        let min = crate::daemon::protocol::TermSize::MIN_COLS;
+        let mut p = Parser::new(3, min, 0);
+        p.process("中中a中🙂\r\n中".as_bytes());
+        let mut p = Parser::new(3, 10, 0);
+        p.process("中中中中中\r\n中".as_bytes());
+        p.screen_mut().set_size(3, min);
+        p.process("中x中".as_bytes());
+        assert_eq!(p.screen().size(), (3, min));
+    }
+}

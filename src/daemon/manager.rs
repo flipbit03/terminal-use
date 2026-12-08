@@ -158,6 +158,9 @@ impl SessionManager {
                 message: "Daemon is shutting down — retry to get a fresh daemon".into(),
             };
         }
+        if let Err(message) = size.validate() {
+            return Response::Error { message };
+        }
 
         let session_name = self.allocate_name(name);
 
@@ -355,6 +358,9 @@ impl SessionManager {
     }
 
     async fn handle_resize(&mut self, name: &str, size: TermSize) -> Response {
+        if let Err(message) = size.validate() {
+            return Response::Error { message };
+        }
         match self.sessions.get_mut(name) {
             Some(session) => match session.resize(size).await {
                 Ok(()) => Response::Ok,
@@ -442,7 +448,7 @@ pub async fn handle_mouse_glided(
             (
                 vt_mode_to_proto(screen.mouse_protocol_mode()),
                 vt_encoding_to_proto(screen.mouse_protocol_encoding()),
-                screen.text_rows(),
+                mouse::search_rows(&screen),
             )
         };
         Snapshot {
@@ -590,7 +596,7 @@ struct Snapshot {
     buttons_held: Vec<MouseButton>,
     mode: MouseMode,
     encoding: MouseEncoding,
-    screen_rows: Vec<String>,
+    screen_rows: Vec<mouse::SearchRow>,
 }
 
 /// Cells the pre-action glide should visit.
@@ -1009,6 +1015,40 @@ fn interpolate_path(c1: u16, r1: u16, c2: u16, r2: u16) -> Vec<(u16, u16)> {
 mod tests {
     use super::*;
     use crate::daemon::protocol::{MouseButton, ScrollDir};
+
+    #[tokio::test]
+    async fn daemon_rejects_sizes_below_the_minimum() {
+        // A protocol client bypassing the CLI still can't create or resize to
+        // a 1-column terminal (alacritty panics / hangs on wide chars there).
+        let mut mgr = SessionManager::new();
+        let run = |cols| Request::Run {
+            command: "true".into(),
+            args: vec![],
+            name: Some(format!("min{cols}")),
+            size: TermSize { cols, rows: 3 },
+            scrollback: 0,
+            env: vec![],
+            cwd: None,
+            term: "xterm-256color".into(),
+            shell: false,
+        };
+        for cols in [0, 1] {
+            match mgr.handle(run(cols)).await {
+                Response::Error { message } => {
+                    assert!(message.contains("at least 2x1"), "{message}")
+                }
+                other => panic!("cols {cols}: expected an error, got {other:?}"),
+            }
+        }
+        let resize = Request::Resize {
+            name: "anything".into(),
+            size: TermSize { cols: 1, rows: 3 },
+        };
+        match mgr.handle(resize).await {
+            Response::Error { message } => assert!(message.contains("at least 2x1"), "{message}"),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
 
     fn coords(col: u16, row: u16) -> MouseTarget {
         MouseTarget::Coords { col, row }

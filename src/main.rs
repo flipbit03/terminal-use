@@ -279,14 +279,9 @@ fn parse_size(s: &str) -> Result<TermSize, String> {
     let rows = parts[1]
         .parse::<u16>()
         .map_err(|_| format!("Invalid rows: {:?}", parts[1]))?;
-    // A 0-column or 0-row terminal crashes the emulator (and with it the
-    // daemon and every session).
-    if cols == 0 || rows == 0 {
-        return Err(format!(
-            "Invalid size: {s:?}. Columns and rows must be at least 1"
-        ));
-    }
-    Ok(TermSize { cols, rows })
+    let size = TermSize { cols, rows };
+    size.validate()?;
+    Ok(size)
 }
 
 fn parse_env(s: &str) -> Result<(String, String), String> {
@@ -446,7 +441,9 @@ mod tests {
     fn zero_sized_terminals_are_rejected() {
         assert!(super::parse_size("0x5").is_err());
         assert!(super::parse_size("5x0").is_err());
-        assert!(super::parse_size("1x1").is_ok());
+        // 1 column: alacritty panics / hangs on wide characters.
+        assert!(super::parse_size("1x5").is_err());
+        assert!(super::parse_size("2x1").is_ok());
     }
 
     #[test]
