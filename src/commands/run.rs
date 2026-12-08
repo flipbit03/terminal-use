@@ -1,7 +1,7 @@
 use anyhow::Result;
 
 use crate::daemon::protocol::{Request, Response, TermSize};
-use crate::daemon::server::{ensure_daemon, send_request};
+use crate::daemon::server::request;
 use crate::output::Format;
 
 #[allow(clippy::too_many_arguments)]
@@ -17,9 +17,7 @@ pub async fn run(
     shell: bool,
     format: Format,
 ) -> Result<()> {
-    ensure_daemon()?;
-
-    let resp = send_request(&Request::Run {
+    let resp = request(&Request::Run {
         command,
         args,
         name,

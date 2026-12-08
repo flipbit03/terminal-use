@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 
 use crate::daemon::protocol::{Request, Response};
-use crate::daemon::server::{ensure_daemon, send_request};
+use crate::daemon::server::request;
 use crate::output::Format;
 use crate::paths::auto_png_path;
 use crate::render::fonts::{FontPaths, FontSet};
@@ -14,9 +14,7 @@ use crate::render::screen::ScreenSnapshot;
 use crate::render::text;
 
 pub async fn run_text(name: String, format: Format) -> Result<()> {
-    ensure_daemon()?;
-
-    match send_request(&Request::Screenshot { name }).await? {
+    match request(&Request::Screenshot { name }).await? {
         Response::Screenshot {
             content,
             rows,
@@ -74,9 +72,7 @@ pub async fn run_png(
     // Resolve fonts first: a bad --font* path fails before touching the daemon.
     let fonts = resolve_fonts(&font_paths, &mut std::io::stderr())?;
 
-    ensure_daemon()?;
-
-    let response = send_request(&Request::ScreenshotAnsi { name: name.clone() }).await?;
+    let response = request(&Request::ScreenshotAnsi { name: name.clone() }).await?;
     let (ansi_bytes, rows, cols, mouse_cursor, mouse_held) = match response {
         Response::ScreenshotAnsi {
             content_b64,

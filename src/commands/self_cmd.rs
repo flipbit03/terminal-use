@@ -51,9 +51,36 @@ async fn run_update(args: UpdateArgs) -> Result<()> {
     println!("Updating tu {current} -> {latest}");
 
     if cfg!(feature = "binary-release") {
-        update_binary(&latest).await
+        update_binary(&latest).await?;
     } else {
-        update_cargo().await
+        update_cargo().await?;
+    }
+    restart_stale_daemon(&latest).await;
+    Ok(())
+}
+
+/// A running daemon keeps serving with the old binary (#24): stop it when it
+/// is idle, so the next command starts the new one; otherwise say how.
+async fn restart_stale_daemon(installed: &str) {
+    use crate::daemon::server::{self, DaemonVersion};
+    if !server::is_daemon_running() || !server::socket_path().exists() {
+        return;
+    }
+    match server::reconcile_daemon_version(installed).await {
+        Ok(DaemonVersion::Current | DaemonVersion::NotOlder | DaemonVersion::Gone) => {}
+        Ok(DaemonVersion::Stopped { was }) => println!(
+            "Stopped the idle daemon ({}); the next tu command starts tu {installed}.",
+            server::describe_version(&was)
+        ),
+        Ok(DaemonVersion::Stale { was, sessions }) => println!(
+            "The daemon is still running {} with {sessions} session(s). Run `tu daemon stop` \
+             when you can (it kills them); the next tu command then starts tu {installed}.",
+            server::describe_version(&was)
+        ),
+        Err(e) => eprintln!(
+            "Could not check the running daemon ({e:#}). Run `tu daemon stop` so the next \
+             tu command starts tu {installed}."
+        ),
     }
 }
 

@@ -9,7 +9,7 @@ use crate::daemon::server::{ensure_daemon, send_request};
 
 /// Run the attach live viewer.
 pub async fn run(initial_name: String) -> Result<()> {
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     // Enter raw mode + alternate screen
     let mut tty = RawTerminal::enter()?;

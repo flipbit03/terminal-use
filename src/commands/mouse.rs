@@ -11,7 +11,7 @@ use clap::{Args, Subcommand};
 use crate::daemon::protocol::{
     MouseAction, MouseButton, MouseTarget, Request, Response, ScrollDir,
 };
-use crate::daemon::server::{ensure_daemon, send_request};
+use crate::daemon::server::request;
 use crate::mouse;
 use crate::output::Format;
 
@@ -149,8 +149,6 @@ pub struct CommonOpts {
 }
 
 pub async fn run(cmd: MouseCmd, format: Format) -> Result<()> {
-    ensure_daemon()?;
-
     match cmd {
         MouseCmd::State { name } => run_state(name, format).await,
         MouseCmd::Click {
@@ -284,7 +282,7 @@ pub async fn run(cmd: MouseCmd, format: Format) -> Result<()> {
 }
 
 async fn run_state(name: String, format: Format) -> Result<()> {
-    match send_request(&Request::MouseState { name }).await? {
+    match request(&Request::MouseState { name }).await? {
         Response::MouseState {
             mode,
             encoding,
@@ -381,7 +379,7 @@ async fn send_action(name: &str, action: MouseAction, force: bool) -> Result<()>
         action,
         force,
     };
-    match send_request(&req).await? {
+    match request(&req).await? {
         Response::Ok => Ok(()),
         Response::Error { message } => bail!("{message}"),
         other => bail!("Unexpected response: {other:?}"),
