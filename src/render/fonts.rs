@@ -192,21 +192,27 @@ impl FontSet {
     /// Resolve all four faces from the user's `--font*` paths. Returns the set
     /// plus any warnings (one line per face whose `M` advance differs from the
     /// regular face's by more than 5%), for the caller to print to stderr.
+    ///
+    /// The font files are leaked (kept for the life of the process) so every
+    /// face can borrow them: call this once per process (as `tu screenshot`
+    /// does), never per request in a long-lived process like the daemon.
     pub fn resolve(paths: &FontPaths) -> Result<(Self, Vec<String>)> {
         // Each distinct path is read once and kept for the life of the
         // process; every face from it borrows those bytes (`tu screenshot`
         // resolves fonts once, then exits). The same path under several flags
         // shares one buffer.
-        let mut read: Vec<(&str, &'static [u8])> = Vec::new();
+        let mut read: Vec<(std::path::PathBuf, &'static [u8])> = Vec::new();
         let mut files: [Option<&'static [u8]>; 4] = Default::default();
         for kind in FaceKind::ALL {
             if let Some(path) = paths.get(kind) {
-                let bytes = match read.iter().find(|(p, _)| *p == path) {
+                // Compare canonical paths, so `./a.ttf` and `a.ttf` share too.
+                let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+                let bytes = match read.iter().find(|(p, _)| *p == key) {
                     Some((_, b)) => *b,
                     None => {
                         let b: &'static [u8] =
                             Box::leak(read_font_file(kind.flag(), path)?.into_boxed_slice());
-                        read.push((path, b));
+                        read.push((key, b));
                         b
                     }
                 };
@@ -394,18 +400,19 @@ impl FontSet {
     }
 }
 
-/// A percentage with one decimal, or two when one would hide that it's over
-/// the 5% threshold (5.02 → "5.02", not "5.0").
+/// A percentage with one decimal, or more when fewer would hide that it's
+/// over the 5% threshold (5.02 → "5.02", not "5.0").
 fn format_pct(pct: f32) -> String {
-    let one = format!("{pct:.1}");
-    if one
-        .parse::<f32>()
-        .is_ok_and(|v| v <= ADVANCE_WARN_RATIO * 100.0)
-    {
-        format!("{pct:.2}")
-    } else {
-        one
+    // Enough decimals that a value over the threshold never prints as the
+    // threshold itself (5.004 -> "5.004", not "5.00").
+    let limit = ADVANCE_WARN_RATIO * 100.0;
+    for decimals in 1..=4 {
+        let text = format!("{pct:.decimals$}");
+        if pct <= limit || text.parse::<f32>().is_ok_and(|v| v > limit) {
+            return text;
+        }
     }
+    format!("{pct}")
 }
 
 fn stand_in(from: &Face, from_kind: FaceKind, synthetic_bold: bool) -> Face {
@@ -427,8 +434,25 @@ fn m_advance_em(font: &FontArc) -> f32 {
     font.as_scaled(PX).h_advance(font.glyph_id('M')) / PX
 }
 
+/// Largest font file tu reads (the biggest real CJK collections are ~120 MB);
+/// keeps `--font /dev/zero` and the like from reading forever.
+const MAX_FONT_FILE: u64 = 512 * 1024 * 1024;
+
 fn read_font_file(flag: &str, path: &str) -> Result<Vec<u8>> {
-    std::fs::read(Path::new(path)).with_context(|| format!("{flag}: read font file {path:?}"))
+    use std::io::Read;
+    let file = std::fs::File::open(Path::new(path))
+        .with_context(|| format!("{flag}: read font file {path:?}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FONT_FILE + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("{flag}: read font file {path:?}"))?;
+    if bytes.len() as u64 > MAX_FONT_FILE {
+        bail!(
+            "{flag}: font file {path:?} is larger than {} MiB",
+            MAX_FONT_FILE / (1024 * 1024)
+        );
+    }
+    Ok(bytes)
 }
 
 /// How to load a font file for one target style, decided by probing the file
@@ -543,9 +567,9 @@ fn is_variable(axes: &[Axis]) -> bool {
 
 /// Plan loading `bytes` for target style `kind`:
 /// - collection → the face whose OS/2 bold and italic-or-oblique bits match
-///   `kind` exactly (closest weight class), else a variable face whose axes
-///   can produce it, else index 0; the chosen face is then planned like a
-///   single file;
+///   `kind` exactly, else a variable face whose axes can produce it (within
+///   each: monospace first, then closest weight class), else index 0; the
+///   chosen face is then planned like a single file;
 /// - variable font → axes set per [`variation_coords`];
 /// - plain file → as is.
 fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
@@ -563,16 +587,24 @@ fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
         // Thin/Light/Medium faces whose bold bit is clear too), then a
         // variable face whose axes can produce the style.
         let target = if kind.is_bold() { 700 } else { 400 };
-        let mut best: Option<((u8, i32), u32)> = None;
+        let mut best: Option<((u8, u8, i32), u32)> = None;
         for i in 0..n {
             // A face that fails to parse can't match; keep looking.
             let Ok(face) = ttf_parser::Face::parse(bytes, i) else {
                 continue;
             };
+            // Within a tier, a monospace face beats a proportional one (a
+            // CJK collection often lists its proportional family first),
+            // then the closest weight class.
+            let proportional = u8::from(!is_monospace(&face));
             let rank = if os2_matches(&face, kind) {
-                Some((0, (face.weight().to_number() as i32 - target).abs()))
+                Some((
+                    0,
+                    proportional,
+                    (face.weight().to_number() as i32 - target).abs(),
+                ))
             } else if plan_face(&face, i, kind).provides {
-                Some((1, 0))
+                Some((1, proportional, 0))
             } else {
                 None
             };
@@ -599,6 +631,17 @@ fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
         plan.provides = kind == FaceKind::Regular;
     }
     Ok(plan)
+}
+
+/// Monospace by the `post` table's isFixedPitch, or by `i` and `M` sharing
+/// one advance (CJK monospace fonts often leave isFixedPitch clear because
+/// their ideographs are double width).
+fn is_monospace(face: &ttf_parser::Face<'_>) -> bool {
+    if face.is_monospaced() {
+        return true;
+    }
+    let adv = |c| face.glyph_index(c).and_then(|g| face.glyph_hor_advance(g));
+    matches!((adv('i'), adv('M')), (Some(a), Some(b)) if a == b && a > 0)
 }
 
 /// The face's OS/2 bold and italic-or-oblique bits match `kind` exactly.
@@ -1322,6 +1365,55 @@ pub(crate) mod tests {
         assert!(err.starts_with("--font-bold: font has no usable"), "{err}");
     }
 
+    /// A copy of a single-face font made proportional: `M` widened and the
+    /// post table's isFixedPitch cleared.
+    fn proportional(font: &[u8]) -> Vec<u8> {
+        let mut out = with_m_advance_scaled(font, 1.3);
+        let post = table_offset(font, b"post");
+        out[post + 12..post + 16].fill(0);
+        out
+    }
+
+    #[test]
+    fn collection_prefers_a_monospace_face() {
+        // Like Noto Sans CJK: the proportional family is listed first.
+        let prop = proportional(EMBEDDED_REGULAR);
+        assert!(!is_monospace(&ttf_parser::Face::parse(&prop, 0).unwrap()));
+        assert!(is_monospace(
+            &ttf_parser::Face::parse(EMBEDDED_REGULAR, 0).unwrap()
+        ));
+        let ttc = build_ttc(&[&prop, EMBEDDED_REGULAR]);
+        let (set, warnings) = FontSet::resolve_bytes(files(Some(ttc), None, None, None)).unwrap();
+        assert_eq!(set.regular().collection_index, 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn static_italic_collection_as_font_gets_its_bold_italic_for_bold() {
+        // [Italic, BoldItalic], no upright face: Regular is the italic face,
+        // so the set has an italic baseline and Bold is the BoldItalic face.
+        let ttc = build_ttc(&[EMBEDDED_ITALIC, EMBEDDED_BOLD_ITALIC]);
+        let (set, _) = FontSet::resolve_bytes(files(Some(ttc), None, None, None)).unwrap();
+        assert_eq!(set.regular().collection_index, 0);
+        let bold = set.face(FaceKind::Bold);
+        assert_eq!(bold.source, FaceSource::FromRegularFile);
+        assert_eq!(bold.collection_index, 1);
+        assert!(!bold.synthetic_bold);
+    }
+
+    #[test]
+    fn equivalent_paths_are_read_once() {
+        let (set, _) = FontSet::resolve(&FontPaths {
+            regular: Some("src/render/fonts/JetBrainsMono-Regular.ttf".into()),
+            bold: Some("./src/render/fonts/JetBrainsMono-Regular.ttf".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let a = set.regular().font.font_data().as_ptr();
+        let b = set.face(FaceKind::Bold).font.font_data().as_ptr();
+        assert_eq!(a, b);
+    }
+
     #[test]
     fn same_path_under_several_flags_is_read_once() {
         let path = concat!(
@@ -1346,6 +1438,8 @@ pub(crate) mod tests {
         assert_eq!(format_pct(5.049), "5.05");
         assert_eq!(format_pct(5.33), "5.3");
         assert_eq!(format_pct(50.0), "50.0");
+        assert_eq!(format_pct(5.004), "5.004");
+        assert_eq!(format_pct(4.9), "4.9");
     }
 
     #[test]

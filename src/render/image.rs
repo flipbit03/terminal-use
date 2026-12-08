@@ -30,9 +30,10 @@ use crate::render::colors::color_to_rgba;
 use crate::render::fonts::{FaceKind, FontSet};
 use crate::render::screen::{Cell, ScreenSnapshot, UnderlineStyle};
 
-/// Largest image side tu will allocate, in pixels (an RGBA image at this
-/// size on both sides is 1 GiB).
-const MAX_IMAGE_SIDE: f64 = 16384.0;
+/// Largest image tu will allocate, in pixels: 128 Mpx = 512 MiB of RGBA. A
+/// total (not per-side) bound, so tall-but-thin grids (e.g. 80x1000 at the
+/// default size: 510x16801 px) still render.
+const MAX_IMAGE_PIXELS: f64 = 128.0 * 1024.0 * 1024.0;
 
 /// Foreground multiplier for dim/faint (SGR 2) cells — alacritty's `DIM_FACTOR`.
 pub const DIM_FACTOR: f32 = 0.66;
@@ -153,6 +154,20 @@ fn encode_png(image: &RgbaImage) -> Result<Vec<u8>> {
         )
         .context("encode PNG screenshot")?;
     Ok(bytes)
+}
+
+/// `Err(reason)` when a `width x height` px image is too big to allocate.
+fn check_image_size(width_px: f64, height_px: f64) -> Result<(), String> {
+    if width_px > u32::MAX as f64 || height_px > u32::MAX as f64 {
+        return Err("too large".into());
+    }
+    if width_px * height_px > MAX_IMAGE_PIXELS {
+        return Err(format!(
+            "limit {} megapixels",
+            MAX_IMAGE_PIXELS / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(())
 }
 
 /// Multiply each RGB channel by [`DIM_FACTOR`], rounding to nearest.
@@ -312,12 +327,14 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
             screen.rows()
         ));
     }
-    if width_px > MAX_IMAGE_SIDE || height_px > MAX_IMAGE_SIDE {
-        return Err(anyhow!(
-            "font size {} px would make a {width_px}x{height_px} px image (limit {MAX_IMAGE_SIDE} px per side)",
+    check_image_size(width_px, height_px).map_err(|limit| {
+        anyhow!(
+            "a {}x{} screen at font size {} px would make a {width_px}x{height_px} px image ({limit})",
+            screen.cols(),
+            screen.rows(),
             config.font_size
-        ));
-    }
+        )
+    })?;
 
     let width = width_px as u32;
     let height = height_px as u32;
@@ -662,9 +679,19 @@ mod tests {
         let err = shot(2, 4, b"hi").font_size(1e-45).render().unwrap_err();
         assert!(err.to_string().contains("too small"), "{err}");
         let err = shot(40, 120, b"hi").font_size(1000.0).render().unwrap_err();
-        assert!(err.to_string().contains("limit"), "{err}");
+        assert!(err.to_string().contains("120x40 screen"), "{err}");
+        assert!(err.to_string().contains("megapixels"), "{err}");
         // A big-but-sane size still renders.
         assert!(shot(2, 4, b"hi").font_size(200.0).render().is_ok());
+    }
+
+    #[test]
+    fn tall_thin_screens_are_within_the_image_limit() {
+        // 80x1000 at the default 14 px is 510x16801 px (~8.6 Mpx): allowed,
+        // as on v1.4.1. Checked without allocating.
+        assert!(super::check_image_size(510.0, 16801.0).is_ok());
+        assert!(super::check_image_size(36364.0, 48000.0).is_err());
+        assert!(super::check_image_size(1.0, 5e9).is_err());
     }
 
     #[test]
