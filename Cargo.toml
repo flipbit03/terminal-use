@@ -33,6 +33,12 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 semver = "1"
 ttf-parser = "0.25"
+# Shapes emoji sequences (ZWJ, flags, skin tones, keycaps) with the embedded
+# Noto Color Emoji's GSUB for PNG screenshots. Same ttf-parser as ab_glyph.
+rustybuzz = "0.20"
+# Rasterizes color emoji (COLRv1 paint graphs: gradients, layers, blend
+# modes) for PNG screenshots; imageproc only draws outlines.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [dev-dependencies]
 ring = "0.17"

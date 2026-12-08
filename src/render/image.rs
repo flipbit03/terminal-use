@@ -19,15 +19,16 @@
 
 use std::path::Path;
 
-use ab_glyph::{Font, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use anyhow::{anyhow, Context, Result};
 use image::ImageEncoder;
-use image::{ImageBuffer, Rgba, RgbaImage};
+use image::{ImageBuffer, Pixel, Rgba, RgbaImage};
 use imageproc::drawing::{draw_filled_rect_mut, draw_text_mut};
 use imageproc::rect::Rect;
 
+use crate::render::boxdraw;
 use crate::render::colors::color_to_rgba;
-use crate::render::fonts::{FaceKind, FontSet};
+use crate::render::fonts::{FaceKind, FontSet, Pick, Shaped, Tier};
 use crate::render::screen::{Cell, ScreenSnapshot, UnderlineStyle};
 
 /// Largest image tu will allocate, in pixels: 128 Mpx = 512 MiB of RGBA. A
@@ -175,20 +176,192 @@ fn check_image_size(width_px: f64, height_px: f64) -> Result<(), String> {
 /// grows with its pixel area (a glyph scaled ~100x took minutes).
 const MAX_GLYPH_CELLS: f32 = 8.0;
 
-/// Whether every glyph of `cell` fits within [`MAX_GLYPH_CELLS`] cells.
-fn glyphs_fit(fonts: &FontSet, cell: &Cell, scale: PxScale, geo: &Geometry) -> bool {
-    let font = &fonts
-        .face(FaceKind::for_attrs(cell.attrs.bold, cell.attrs.italic))
-        .font;
-    text_fits(font, &cell.contents, scale, geo)
+/// Whether every glyph of a picked cell fits within [`MAX_GLYPH_CELLS`] cells.
+fn glyphs_fit(pick: &Pick, scale: PxScale, geo: &Geometry) -> bool {
+    text_fits(pick.font, &pick.text, scale, geo)
+}
+
+/// Whether glyph `id` of `font` fits within [`MAX_GLYPH_CELLS`] cells.
+fn glyph_fits(font: &FontArc, id: GlyphId, scale: PxScale, geo: &Geometry) -> bool {
+    let glyph = id.with_scale_and_position(scale, ab_glyph::point(0.0, geo.ascent));
+    font.outline_glyph(glyph).is_none_or(|g| {
+        let b = g.px_bounds();
+        b.width() <= MAX_GLYPH_CELLS * geo.cell_w as f32
+            && b.height() <= MAX_GLYPH_CELLS * geo.cell_h as f32
+    })
+}
+
+/// Draw glyph `id` of `font` with its origin at `x` and its baseline at
+/// `top + ascent`, blended the way imageproc's `draw_text_mut` blends (which
+/// can only draw characters, not a shaped glyph).
+fn draw_glyph(
+    image: &mut RgbaImage,
+    color: Rgba<u8>,
+    x: i32,
+    top: i32,
+    scale: PxScale,
+    font: &FontArc,
+    id: GlyphId,
+) {
+    let ascent = font.as_scaled(scale).ascent();
+    let glyph = id.with_scale_and_position(scale, ab_glyph::point(0.0, ascent));
+    let Some(outlined) = font.outline_glyph(glyph) else {
+        return;
+    };
+    let bounds = outlined.px_bounds();
+    let (x0, y0) = (
+        x + bounds.min.x.round() as i32,
+        top + bounds.min.y.round() as i32,
+    );
+    let (w, h) = (image.width() as i32, image.height() as i32);
+    outlined.draw(|gx, gy, coverage| {
+        let (px, py) = (x0 + gx as i32, y0 + gy as i32);
+        if (0..w).contains(&px) && (0..h).contains(&py) {
+            let alpha = (color[3] as f32 * coverage.clamp(0.0, 1.0)) as u8;
+            let pixel = image.get_pixel_mut(px as u32, py as u32);
+            pixel.blend(&Rgba([color[0], color[1], color[2], alpha]));
+        }
+    });
+}
+
+/// A color (COLRv1) glyph to paint, fitted to `cells` cells.
+struct ColorGlyph<'a> {
+    tier: &'a Tier,
+    face: &'a ttf_parser::Face<'static>,
+    glyph: GlyphId,
+    cells: usize,
+}
+
+/// Paint `color` with its origin at `x` and its baseline at `top + ascent`.
+/// Color glyphs keep their own colors: `fg` only fills paints that ask for
+/// the text color, and `faint` (SGR 2) darkens the glyph like dim text. No synthetic
+/// bold or italic. Painted into a pixmap covering the glyph's cells plus
+/// half a cell around them, so a glyph can't spill further.
+#[allow(clippy::too_many_arguments)]
+fn draw_color_glyph(
+    image: &mut RgbaImage,
+    color: &ColorGlyph,
+    x: i32,
+    top: i32,
+    scale: PxScale,
+    geo: &Geometry,
+    fg: Rgba<u8>,
+    faint: bool,
+) {
+    let margin = (geo.cell_w + 1) / 2;
+    let (x0, y0) = (x - margin, top - margin);
+    let width = color.cells as i32 * geo.cell_w + 2 * margin;
+    let height = geo.cell_h + 2 * margin;
+    let to_px = color
+        .tier
+        .glyph_transform(color.glyph, color.cells, scale)
+        .post_translate((x - x0) as f32, top as f32 + geo.ascent - y0 as f32);
+    let foreground = ttf_parser::RgbaColor::new(fg[0], fg[1], fg[2], fg[3]);
+    let glyph = ttf_parser::GlyphId(color.glyph.0);
+    let Some(pixmap) = crate::render::color::paint_glyph(
+        color.face,
+        glyph,
+        to_px,
+        width.max(1) as u32,
+        height.max(1) as u32,
+        foreground,
+    ) else {
+        return;
+    };
+    let (w, h) = (image.width() as i32, image.height() as i32);
+    for (i, px) in pixmap.pixels().iter().enumerate() {
+        if px.alpha() == 0 {
+            continue;
+        }
+        let (ix, iy) = (
+            x0 + (i as u32 % pixmap.width()) as i32,
+            y0 + (i as u32 / pixmap.width()) as i32,
+        );
+        if !((0..w).contains(&ix) && (0..h).contains(&iy)) {
+            continue;
+        }
+        let c = px.demultiply();
+        let mut src = Rgba([c.red(), c.green(), c.blue(), c.alpha()]);
+        if faint {
+            src = dim(src);
+        }
+        image.get_pixel_mut(ix as u32, iy as u32).blend(&src);
+    }
+}
+
+/// An emoji sequence drawn as one glyph over columns `start..end`.
+struct Sequence<'a> {
+    start: usize,
+    end: usize,
+    shaped: Shaped<'a>,
+}
+
+/// Emoji sequences in `row` that the fallback chain shapes into one glyph.
+///
+/// alacritty_terminal keeps no grapheme clusters, so a sequence is spread
+/// over cells: a ZWJ ends the cell before the next emoji's, a skin tone and
+/// each of a flag's regional indicators get a cell of their own. Keycaps and
+/// tag flags fit in one cell (their extra characters are zero-width).
+/// Regrouped here: cells joined by a trailing ZWJ or a leading skin tone, and
+/// regional indicators in pairs, left to right.
+fn combined_sequences<'a>(row: &[Cell], fonts: &'a FontSet) -> Vec<Sequence<'a>> {
+    // (first column, column after it, text) of each character's cell.
+    let units: Vec<(usize, usize, &str)> = row
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_wide_continuation && !c.contents.is_empty())
+        .map(|(col, c)| {
+            let wide = row.get(col + 1).is_some_and(|n| n.is_wide_continuation);
+            (col, col + 1 + usize::from(wide), c.contents.as_str())
+        })
+        .collect();
+    let single = |s: &str, range: std::ops::RangeInclusive<char>| {
+        let mut chars = s.chars();
+        chars.next().is_some_and(|c| range.contains(&c)) && chars.next().is_none()
+    };
+    let regional = |s: &str| single(s, '\u{1F1E6}'..='\u{1F1FF}');
+    let joins = |prev: &str, next: &str| {
+        prev.ends_with('\u{200D}')
+            || next
+                .chars()
+                .next()
+                .is_some_and(|c| ('\u{1F3FB}'..='\u{1F3FF}').contains(&c))
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < units.len() {
+        let adjacent = |j: usize| j < units.len() && units[j].0 == units[j - 1].1;
+        let mut j = i + 1;
+        if regional(units[i].2) {
+            if adjacent(j) && regional(units[j].2) {
+                j += 1;
+            }
+        } else {
+            while adjacent(j) && joins(units[j - 1].2, units[j].2) {
+                j += 1;
+            }
+        }
+        if j - i > 1 || units[i].2.chars().nth(1).is_some() {
+            let text: String = units[i..j].iter().map(|u| u.2).collect();
+            if let Some(shaped) = fonts.shape_sequence(&text) {
+                out.push(Sequence {
+                    start: units[i].0,
+                    end: units[j - 1].1,
+                    shaped,
+                });
+            }
+        }
+        i = j;
+    }
+    out
 }
 
 /// Whether every glyph of `text` in `font` fits within [`MAX_GLYPH_CELLS`]
 /// cells (used for cell contents and the mouse-cursor glyph alike).
 fn text_fits(font: &impl Font, text: &str, scale: PxScale, geo: &Geometry) -> bool {
     let (max_w, max_h) = (
-        MAX_GLYPH_CELLS * geo.char_width,
-        MAX_GLYPH_CELLS * geo.line_height,
+        MAX_GLYPH_CELLS * geo.cell_w as f32,
+        MAX_GLYPH_CELLS * geo.cell_h as f32,
     );
     text.chars().all(|c| {
         let glyph = font
@@ -221,14 +394,38 @@ fn cell_colors(cell: &Cell) -> (Rgba<u8>, Rgba<u8>) {
     }
 }
 
-/// Per-screen glyph/decoration geometry, in pixels.
+/// Per-screen glyph/decoration geometry, in pixels. The grid is whole
+/// pixels: every cell is `cell_w` x `cell_h`, cell `(col, row)` starts at
+/// `(col * cell_w, row * cell_h)`. Only glyph drawing inside a cell is
+/// fractional.
 struct Geometry {
-    char_width: f32,
-    line_height: f32,
+    cell_w: i32,
+    cell_h: i32,
     /// Distance from the cell top to the baseline.
     ascent: f32,
     /// Decoration line thickness: `max(1, round(font_size / 14))`.
     thickness: i32,
+    /// Light box-drawing line thickness: about 0.1 em, like JetBrains Mono's
+    /// own line glyphs.
+    box_light: i32,
+}
+
+/// `v` rounded to whole pixels, at least 1. Like a terminal, tu rounds the
+/// font's metrics once; a line whose width and the cell's differ in parity
+/// then sits half a pixel off centre, identically in every cell.
+fn whole(v: f32) -> i32 {
+    // Saturating cast: absurd sizes are caught by the image-size check.
+    (v.round() as i32).max(1)
+}
+
+impl Geometry {
+    fn col_x(&self, col: usize) -> i32 {
+        col as i32 * self.cell_w
+    }
+
+    fn row_y(&self, row: usize) -> i32 {
+        row as i32 * self.cell_h
+    }
 }
 
 /// Paint `[x0, x1) × [y0, y1)` with `color`, clipped to the image.
@@ -267,8 +464,6 @@ fn draw_underline(
         bottom,
     } = cell;
     let t = geo.thickness;
-    // The real bottom of this row: rows sit on rounded positions, so their
-    // heights alternate by a pixel; `top + line_height.round()` can overshoot.
     let cell_bottom = bottom;
     let baseline = top + geo.ascent.round() as i32;
     // Vertical extent of the pattern: single/dotted/dashed t, double and curly 3t.
@@ -337,38 +532,38 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
     let regular = &fonts.regular().font;
     let scale = PxScale::from(config.font_size);
     let scaled_regular = regular.as_scaled(scale);
+    // Cells are whole pixels, as in a real terminal: every cell has the same
+    // pixel size, so lines and blocks sit at the same offset in every column
+    // and row, and text spacing is even. (A fractional cell width made cells
+    // alternate between, say, 9 and 10 px.)
+    let advance = scaled_regular.h_advance(regular.glyph_id('M'));
+    let line = config.font_size * config.line_height;
+    if !(advance.is_finite() && line.is_finite() && scaled_regular.ascent().is_finite()) {
+        return Err(anyhow!(
+            "font size {} px is out of range for a {}x{} screen",
+            config.font_size,
+            screen.cols(),
+            screen.rows()
+        ));
+    }
     let geo = Geometry {
-        char_width: scaled_regular.h_advance(regular.glyph_id('M')),
-        line_height: config.font_size * config.line_height,
+        // Saturating casts: absurd sizes are caught by the image-size check.
+        cell_w: whole(advance),
+        cell_h: whole(line),
         ascent: scaled_regular.ascent(),
         thickness: ((config.font_size / 14.0).round() as i32).max(1),
+        box_light: {
+            let em = config.font_size * regular.units_per_em().unwrap_or(1000.0)
+                / regular.height_unscaled();
+            whole(em * 0.1)
+        },
     };
 
     // Fonts are validated when resolved, so a degenerate cell here means the
-    // font size itself is out of range for this grid.
-    // Sized in f32, exactly as v1.5.0 did (f64 rounds some sizes 1 px up,
-    // e.g. 40 rows x 21.6 px = 864 in f32 but 864.00002 -> 865 in f64);
-    // widened to f64 only for the limit checks below.
-    let width_px = (screen.cols() as f32 * geo.char_width).ceil() as f64;
-    let height_px = (screen.rows() as f32 * geo.line_height).ceil() as f64;
-    if !(geo.char_width.is_finite() && geo.char_width > 0.0 && geo.ascent.is_finite())
-        || !(width_px >= 1.0 && height_px >= 1.0)
-    {
-        return Err(anyhow!(
-            "font size {} px is too small to render a {}x{} screen",
-            config.font_size,
-            screen.cols(),
-            screen.rows()
-        ));
-    }
-    if !(width_px.is_finite() && height_px.is_finite()) {
-        return Err(anyhow!(
-            "font size {} px is too large to render a {}x{} screen",
-            config.font_size,
-            screen.cols(),
-            screen.rows()
-        ));
-    }
+    // font size itself is out of range for this grid. Whole-pixel cells make
+    // these exact; f64 for the limit checks below.
+    let width_px = screen.cols() as f64 * geo.cell_w as f64;
+    let height_px = screen.rows() as f64 * geo.cell_h as f64;
     check_image_size(width_px, height_px).map_err(|limit| {
         anyhow!(
             "a {}x{} screen at font size {} px would make a {width_px}x{height_px} px image ({limit})",
@@ -384,24 +579,56 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
     let full_rect = Rect::at(0, 0).of_size(width, height);
     draw_filled_rect_mut(&mut image, full_rect, Rgba([0, 0, 0, 255]));
 
-    let col_x = |col: usize| (col as f32 * geo.char_width).round() as i32;
+    let col_x = |col: usize| geo.col_x(col);
 
     // Pass 1: backgrounds.
     for (row_idx, row) in screen.cells().iter().enumerate() {
-        let y = row_idx as f32 * geo.line_height;
         for (col_idx, cell) in row.iter().enumerate() {
-            let x = col_idx as f32 * geo.char_width;
             let (_, bg) = cell_colors(cell);
-            let rect = Rect::at(x.round() as i32, y.round() as i32)
-                .of_size(geo.char_width.ceil() as u32, geo.line_height.ceil() as u32);
+            let rect = Rect::at(geo.col_x(col_idx), geo.row_y(row_idx))
+                .of_size(geo.cell_w as u32, geo.cell_h as u32);
             draw_filled_rect_mut(&mut image, rect, bg);
         }
     }
 
     // Pass 2: glyphs and decorations.
     for (row_idx, row) in screen.cells().iter().enumerate() {
-        let top = (row_idx as f32 * geo.line_height).round() as i32;
-        let bottom = ((row_idx + 1) as f32 * geo.line_height).round() as i32;
+        let (top, bottom) = (geo.row_y(row_idx), geo.row_y(row_idx + 1));
+
+        // Emoji sequences spread over several cells: one glyph across them.
+        let mut in_sequence = vec![false; row.len()];
+        for seq in combined_sequences(row, fonts) {
+            in_sequence[seq.start..seq.end].fill(true);
+            let lead = &row[seq.start];
+            if lead.attrs.hidden {
+                continue;
+            }
+            let (fg, _) = cell_colors(lead);
+            // Centred over the columns the terminal gave the sequence, fitted
+            // to one cell or two.
+            let cols = seq.end - seq.start;
+            let tier = seq.shaped.tier;
+            let font = &tier.fonts[usize::from(cols >= 2)];
+            let fitted_cols = cols.min(2);
+            let x = geo.col_x(seq.start) + (cols - fitted_cols) as i32 * geo.cell_w / 2;
+            let glyph = seq.shaped.glyph;
+            if let Some(face) = tier.color_face(glyph) {
+                let color = ColorGlyph {
+                    tier,
+                    face,
+                    glyph,
+                    cells: fitted_cols,
+                };
+                draw_color_glyph(&mut image, &color, x, top, scale, &geo, fg, lead.attrs.dim);
+            } else if glyph_fits(font, glyph, scale, &geo) {
+                draw_glyph(&mut image, fg, x, top, scale, font, glyph);
+                if lead.attrs.bold {
+                    // Fallback fonts have no bold face: synthetic bold.
+                    draw_glyph(&mut image, fg, x + 1, top, scale, font, glyph);
+                }
+            }
+        }
+
         for (col_idx, cell) in row.iter().enumerate() {
             // A wide character's trailing column takes its decorations from the
             // leading cell, so underline/strike span both columns.
@@ -417,23 +644,45 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
             let x0 = col_x(col_idx);
             let x1 = col_x(col_idx + 1);
 
-            if !cell.is_wide_continuation
+            let mut chars = cell.contents.chars();
+            let box_char = chars
+                .next()
+                .filter(|&c| boxdraw::handles(c) && chars.next().is_none());
+            if let Some(c) = box_char.filter(|_| !cell.is_wide_continuation) {
+                let rect = boxdraw::CellRect {
+                    x0,
+                    x1,
+                    top,
+                    bottom,
+                };
+                boxdraw::draw(&mut image, c, rect, fg, geo.box_light);
+            } else if !cell.is_wide_continuation
+                && !in_sequence[col_idx]
                 && !cell.contents.is_empty()
                 && cell.contents != " "
-                && glyphs_fit(fonts, cell, scale, &geo)
             {
-                let face = fonts.face(FaceKind::for_attrs(cell.attrs.bold, cell.attrs.italic));
-                draw_text_mut(&mut image, fg, x0, top, scale, &face.font, &cell.contents);
-                if face.synthetic_bold {
-                    draw_text_mut(
-                        &mut image,
-                        fg,
-                        x0 + 1,
-                        top,
-                        scale,
-                        &face.font,
-                        &cell.contents,
-                    );
+                let wide = row
+                    .get(col_idx + 1)
+                    .is_some_and(|next| next.is_wide_continuation);
+                let kind = FaceKind::for_attrs(cell.attrs.bold, cell.attrs.italic);
+                let pick = fonts.pick(kind, &cell.contents, wide);
+                let color = pick.tier.and_then(|tier| {
+                    let glyph = pick.font.glyph_id(pick.text.chars().next()?);
+                    Some(ColorGlyph {
+                        tier,
+                        face: tier.color_face(glyph)?,
+                        glyph,
+                        cells: if wide { 2 } else { 1 },
+                    })
+                });
+                if let Some(color) = color {
+                    let faint = cell.attrs.dim;
+                    draw_color_glyph(&mut image, &color, x0, top, scale, &geo, fg, faint);
+                } else if glyphs_fit(&pick, scale, &geo) {
+                    draw_text_mut(&mut image, fg, x0, top, scale, pick.font, &pick.text);
+                    if pick.synthetic_bold {
+                        draw_text_mut(&mut image, fg, x0 + 1, top, scale, pick.font, &pick.text);
+                    }
                 }
             }
 
@@ -511,10 +760,8 @@ fn paint_mouse_cursor(
     font: &impl Font,
     held: bool,
 ) {
-    let x = (cur_col as f32 * geo.char_width).round() as i32;
-    let y = (cur_row as f32 * geo.line_height).round() as i32;
-    let w = geo.char_width.ceil() as u32;
-    let h = geo.line_height.ceil() as u32;
+    let (x, y) = (geo.col_x(cur_col as usize), geo.row_y(cur_row as usize));
+    let (w, h) = (geo.cell_w as u32, geo.cell_h as u32);
 
     let glyph_color = if held {
         // Magenta cell behind a bright-white glyph.
@@ -597,8 +844,8 @@ mod tests {
         let fonts = FontSet::embedded();
         let f = &fonts.regular().font;
         use ab_glyph::{Font, ScaleFont};
-        let cw = f.as_scaled(SIZE).h_advance(f.glyph_id('M'));
-        let lh = SIZE * 1.2;
+        let cw = super::whole(f.as_scaled(SIZE).h_advance(f.glyph_id('M'))) as f32;
+        let lh = super::whole(SIZE * 1.2) as f32;
         let x0 = (col as f32 * cw).round() as u32;
         let x1 = ((col + 1) as f32 * cw).round() as u32;
         (x0, x1, 0, lh.round() as u32)
@@ -721,9 +968,10 @@ mod tests {
 
     #[test]
     fn out_of_range_font_sizes_are_errors_not_panics() {
-        // 1e-45 underflows the cell width to 0 (1e-30 still renders a 1x1 image).
-        let err = shot(2, 4, b"hi").font_size(1e-45).render().unwrap_err();
-        assert!(err.to_string().contains("too small"), "{err}");
+        // Cells are at least 1 px: a vanishing size renders 1 px cells
+        // (blank) instead of a zero-sized image.
+        let img = shot(2, 4, b"hi").font_size(1e-45).render().unwrap();
+        assert_eq!((img.width(), img.height()), (4, 2));
         let err = shot(40, 120, b"hi").font_size(1000.0).render().unwrap_err();
         assert!(err.to_string().contains("120x40 screen"), "{err}");
         assert!(err.to_string().contains("megapixels"), "{err}");
@@ -735,19 +983,21 @@ mod tests {
     }
 
     #[test]
-    fn image_size_matches_v1_5_0_rounding() {
-        // 120x40 at 18 px: line height 21.6 px. v1.5.0 (f32) made the image
-        // 864 px tall; an f64 computation rounds it up to 865 and leaves a
-        // 1 px uncovered bottom row.
+    fn cells_are_whole_pixels() {
+        // 120x40 at 18 px: an 8.18 x 21.6 px cell becomes 8 x 22, so the
+        // image is exactly cols x rows cells, every cell the same size.
         let img = shot(40, 120, b"x").font_size(18.0).render().unwrap();
-        assert_eq!(img.height(), 864);
+        assert_eq!((img.width(), img.height()), (120 * 8, 40 * 22));
+        // Tiny sizes still get 1 px cells rather than none.
+        let img = shot(2, 4, b"hi").font_size(0.5).render().unwrap();
+        assert_eq!((img.width(), img.height()), (4, 2));
     }
 
     #[test]
     fn tall_thin_screens_are_within_the_image_limit() {
-        // 80x1000 at the default 14 px is 510x16801 px (~8.6 Mpx): allowed,
-        // as on v1.4.1. Checked without allocating.
-        assert!(super::check_image_size(510.0, 16801.0).is_ok());
+        // 80x1000 at the default 14 px is 480x17000 px (~8.2 Mpx): allowed.
+        // Checked without allocating.
+        assert!(super::check_image_size(480.0, 17000.0).is_ok());
         assert!(super::check_image_size(36364.0, 48000.0).is_err());
         assert!(super::check_image_size(1.0, 5e9).is_err());
     }
@@ -761,16 +1011,19 @@ mod tests {
             ..Cell::default()
         };
         let scale = ab_glyph::PxScale::from(14.0);
-        let geo = |cw: f32, lh: f32| super::Geometry {
-            char_width: cw,
-            line_height: lh,
+        let geo = |cw: i32, lh: i32| super::Geometry {
+            cell_w: cw,
+            cell_h: lh,
             ascent: 14.0,
             thickness: 1,
+            box_light: 1,
         };
-        // A normal 14 px cell fits; a glyph >8 cells across (here: cells
-        // shrunk to 0.1 px) is skipped.
-        assert!(super::glyphs_fit(&fonts, &cell, scale, &geo(8.4, 16.8)));
-        assert!(!super::glyphs_fit(&fonts, &cell, scale, &geo(0.1, 0.1)));
+        // A normal 14 px cell fits; a glyph >8 cells across (here: a 100 px
+        // glyph in 1 px cells) is skipped.
+        let pick = fonts.pick(FaceKind::Regular, &cell.contents, false);
+        assert!(super::glyphs_fit(&pick, scale, &geo(8, 17)));
+        let huge = ab_glyph::PxScale::from(100.0);
+        assert!(!super::glyphs_fit(&pick, huge, &geo(1, 1)));
     }
 
     #[test]
@@ -882,8 +1135,8 @@ mod tests {
     #[test]
     fn decorations_never_bleed_into_neighbouring_rows() {
         // Decorate the middle row of three and require rows 0 and 2 to stay
-        // pure background, across font sizes where row heights alternate.
-        // Includes sub-pixel and 1-2px rows (no panic, no bleed).
+        // pure background, across font sizes. Includes 1-2px rows (no
+        // panic, no bleed).
         let mut size = 0.5f32;
         while size <= 40.0 {
             for s in ["4", "4:2", "4:3", "4:4", "4:5", "9"] {
@@ -893,9 +1146,8 @@ mod tests {
                     .font_size(size)
                     .render()
                     .unwrap();
-                let lh = size * 1.2;
-                let row1 = lh.round() as u32;
-                let row2 = (2.0 * lh).round() as u32;
+                let lh = super::whole(size * 1.2) as u32;
+                let (row1, row2) = (lh, 2 * lh);
                 for y in (0..row1).chain(row2..img.height()) {
                     for x in 0..img.width() {
                         assert_eq!(
@@ -949,5 +1201,223 @@ mod tests {
         assert!(bold > regular, "synthetic bold {bold} <= regular {regular}");
         // Italic from a lone --font stays upright: identical to regular.
         assert_eq!(draw(b"M").as_raw(), draw(b"\x1b[3mM").as_raw());
+    }
+
+    /// Cell `col`'s pixels, row by row (cells of equal width compare).
+    fn cell_pixels(img: &RgbaImage, col: u32) -> Vec<[u8; 4]> {
+        let (x0, x1, _, _) = cell_rect(col);
+        let w = cell_rect(0).1 - cell_rect(0).0;
+        (0..img.height())
+            .flat_map(|y| (x0..(x0 + w).min(x1)).map(move |x| (x, y)))
+            .map(|(x, y)| img.get_pixel(x, y).0)
+            .collect()
+    }
+
+    /// Rows `[y0, y1)` of cell `col` that hold any ink.
+    fn ink_rows(img: &RgbaImage, col: u32) -> (u32, u32) {
+        let (x0, x1, _, _) = cell_rect(col);
+        let rows: Vec<u32> = (0..img.height())
+            .filter(|&y| (x0..x1).any(|x| img.get_pixel(x, y).0 != BLACK))
+            .collect();
+        (rows[0], rows[rows.len() - 1] + 1)
+    }
+
+    #[test]
+    fn fallback_glyphs_draw_in_their_cell_on_the_shared_baseline() {
+        // ◐ (fallback) and ● (JetBrains Mono): both drawn, inside their
+        // own cells, on the same vertical band.
+        // (Two spaces between: JetBrains Mono's ● itself bleeds a pixel left.)
+        let img = render(5, "◐  ●".as_bytes());
+        assert!(cell_ink(&img, 0, BLACK) > 0);
+        assert_eq!(cell_ink(&img, 1, BLACK), 0, "◐ spills into the next cell");
+        let (fb_top, fb_bottom) = ink_rows(&img, 0);
+        let (top, bottom) = ink_rows(&img, 3);
+        assert!(fb_top.abs_diff(top) <= 2 && fb_bottom.abs_diff(bottom) <= 2);
+        // Not the .notdef box a character nothing covers gets.
+        let tofu = render(4, "\u{10FFFD}".as_bytes());
+        assert!(cell_ink(&tofu, 0, BLACK) > 0);
+        assert_ne!(cell_pixels(&img, 0), cell_pixels(&tofu, 0));
+    }
+
+    #[test]
+    fn braille_spinner_frames_differ() {
+        // Every frame is drawn, and they are not all the same box.
+        let img = render(4, "⠋⠙".as_bytes());
+        assert!(cell_ink(&img, 0, BLACK) > 0 && cell_ink(&img, 1, BLACK) > 0);
+        assert_ne!(cell_pixels(&img, 0), cell_pixels(&img, 1));
+    }
+
+    #[test]
+    fn missing_variation_selector_draws_no_box_in_the_next_cell() {
+        let img = render(4, "✓\u{FE0F}".as_bytes());
+        assert!(cell_ink(&img, 0, BLACK) > 0);
+        assert_eq!(cell_ink(&img, 1, BLACK), 0);
+    }
+
+    #[test]
+    fn emoji_sequences_are_regrouped_across_cells() {
+        let fonts = FontSet::embedded();
+        let mut parser = crate::emu::Parser::new(1, 30, 0);
+        parser.process("👨\u{200D}👩\u{200D}👧🇧🇷🇺🇸👍🏽1\u{FE0F}\u{20E3}ab🇧".as_bytes());
+        let snap = ScreenSnapshot::from_vt100(parser.screen());
+        let spans: Vec<(usize, usize)> = super::combined_sequences(&snap.cells()[0], &fonts)
+            .iter()
+            .map(|s| (s.start, s.end))
+            .collect();
+        // family (3 wide emoji), two flags (2 narrow indicators each), thumb
+        // + tone (2 wide), keycap (1 cell); not "ab" nor the lone indicator.
+        assert_eq!(spans, [(0, 6), (6, 8), (8, 10), (10, 14), (14, 15)]);
+    }
+
+    /// Columns of `img` holding ink.
+    fn ink_columns(img: &RgbaImage) -> (u32, u32) {
+        let cols: Vec<u32> = (0..img.width())
+            .filter(|&x| (0..img.height()).any(|y| img.get_pixel(x, y).0 != BLACK))
+            .collect();
+        (cols[0], cols[cols.len() - 1] + 1)
+    }
+
+    #[test]
+    fn combined_emoji_is_one_glyph_centred_over_its_columns() {
+        // A family spans 6 columns; drawn uncombined it would fill them, as
+        // three faces. Combined: one glyph, two cells wide, in the middle.
+        let img = render(8, "👨\u{200D}👩\u{200D}👧".as_bytes());
+        let (x0, x1) = ink_columns(&img);
+        let (start, end) = (cell_rect(0).0, cell_rect(5).1);
+        let two_cells = cell_rect(1).1 - cell_rect(0).0;
+        assert!(
+            x1 - x0 <= two_cells + 2,
+            "ink {x0}..{x1} wider than 2 cells"
+        );
+        let mid = (x0 + x1) as i32 / 2 - (start + end) as i32 / 2;
+        assert!(
+            mid.abs() <= 2,
+            "ink {x0}..{x1} not centred in {start}..{end}"
+        );
+        // A flag stays inside its two (narrow) columns.
+        let img = render(4, "🇧🇷".as_bytes());
+        let (x0, x1) = ink_columns(&img);
+        assert!(
+            x1 <= cell_rect(1).1 + 1 && x0 + 1 >= cell_rect(0).0,
+            "{x0}..{x1}"
+        );
+    }
+
+    /// Pixels of `img` that are clearly colored (not grey), and the
+    /// brightest channel seen.
+    fn colorful(img: &RgbaImage) -> (usize, u8) {
+        let mut n = 0;
+        let mut max = 0;
+        for p in img.pixels() {
+            let [r, g, b, _] = p.0;
+            max = max.max(r).max(g).max(b);
+            if r.max(g).max(b) - r.min(g).min(b) > 60 {
+                n += 1;
+            }
+        }
+        (n, max)
+    }
+
+    #[test]
+    fn emoji_are_painted_in_color() {
+        let plain = render(4, "😀".as_bytes());
+        let (n, _) = colorful(&plain);
+        assert!(n > 20, "😀 has {n} colored pixels");
+        // SGR colors don't tint a color glyph...
+        let red = render(4, "\x1b[31m😀".as_bytes());
+        assert_eq!(plain.as_raw(), red.as_raw());
+        // ...but dim darkens it.
+        let (_, bright) = colorful(&plain);
+        let (_, dimmed) = colorful(&render(4, "\x1b[2m😀".as_bytes()));
+        assert!(dimmed < bright, "dim {dimmed} >= {bright}");
+        // A flag combined from two cells: Brazil's green and yellow.
+        let flag = render(4, "🇧🇷".as_bytes());
+        let green = flag
+            .pixels()
+            .filter(|p| p[1] > 120 && p[0] < 100 && p[2] < 100)
+            .count();
+        let yellow = flag
+            .pixels()
+            .filter(|p| p[0] > 180 && p[1] > 180 && p[2] < 90)
+            .count();
+        assert!(green > 10 && yellow > 5, "green {green}, yellow {yellow}");
+    }
+
+    #[test]
+    fn progress_bars_and_borders_have_no_seams() {
+        // A █ bar and a │ border at a fractional cell width (#19 review):
+        // every pixel of the bar's cells is lit, and the border is unbroken
+        // from row to row.
+        for size in [14.0, 20.0, 23.3] {
+            let mut parser = crate::emu::Parser::new(3, 20, 0);
+            parser.process("│████████████████\r\n│\r\n│".as_bytes());
+            let img = Screenshot::new(ScreenSnapshot::from_vt100(parser.screen()))
+                .font_size(size)
+                .render()
+                .unwrap();
+            let fonts = FontSet::embedded();
+            let f = &fonts.regular().font;
+            use ab_glyph::{Font, ScaleFont};
+            let cw = super::whole(f.as_scaled(size).h_advance(f.glyph_id('M'))) as f32;
+            let (x0, x1) = (cw as u32, (17.0 * cw) as u32);
+            let bottom = super::whole(size * 1.2) as u32;
+            for y in 0..bottom {
+                for x in x0..x1 {
+                    assert_ne!(
+                        img.get_pixel(x, y).0,
+                        BLACK,
+                        "seam at ({x},{y}) size {size}"
+                    );
+                }
+            }
+            let border = (0..x0).find(|&x| img.get_pixel(x, 0).0 != BLACK).unwrap();
+            let rows = 3 * super::whole(size * 1.2) as u32;
+            assert!(
+                (0..rows).all(|y| img.get_pixel(border, y).0 != BLACK),
+                "size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn box_lines_sit_at_the_same_offset_in_every_cell() {
+        // Every cell is the same whole-pixel size, so each kind of line is
+        // drawn at the same offset in every column and every row, at every
+        // font size (#19 review: lines used to shift by a pixel between
+        // columns of a fractional grid).
+        let fonts = FontSet::embedded();
+        let f = &fonts.regular().font;
+        use ab_glyph::{Font, ScaleFont};
+        for size in 8..=40 {
+            let size = size as f32;
+            let mut parser = crate::emu::Parser::new(6, 7, 0);
+            parser.process("│║┃│║┃│\r\n──═══━━\r\n──═══━━\r\n│║┃│║┃│".as_bytes());
+            let img = Screenshot::new(ScreenSnapshot::from_vt100(parser.screen()))
+                .font_size(size)
+                .render()
+                .unwrap();
+            let cw = super::whole(f.as_scaled(size).h_advance(f.glyph_id('M'))) as u32;
+            let lh = super::whole(size * 1.2) as u32;
+            // Lit x offsets of the vertical line in (col, row).
+            let across = |col: u32, row: u32| -> Vec<u32> {
+                (0..cw)
+                    .filter(|&x| img.get_pixel(col * cw + x, row * lh + lh / 2).0 != BLACK)
+                    .collect()
+            };
+            // Lit y offsets of the horizontal line in (col, row).
+            let down = |col: u32, row: u32| -> Vec<u32> {
+                (0..lh)
+                    .filter(|&y| img.get_pixel(col * cw + cw / 2, row * lh + y).0 != BLACK)
+                    .collect()
+            };
+            for (a, b) in [(0, 3), (1, 4), (2, 5), (0, 6)] {
+                assert_eq!(across(a, 0), across(b, 0), "cols {a}/{b} at {size}px");
+                assert_eq!(across(a, 0), across(a, 3), "rows 0/3, col {a} at {size}px");
+            }
+            for (a, b) in [(0, 1), (2, 4), (5, 6)] {
+                assert_eq!(down(a, 1), down(b, 1), "cols {a}/{b} at {size}px");
+                assert_eq!(down(a, 1), down(a, 2), "rows 1/2, col {a} at {size}px");
+            }
+        }
     }
 }

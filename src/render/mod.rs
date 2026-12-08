@@ -11,6 +11,8 @@
 //!
 //! [`colors`] provides the xterm-256color palette lookup shared by the image renderer.
 
+pub mod boxdraw;
+pub mod color;
 pub mod colors;
 pub mod fonts;
 pub mod image;
