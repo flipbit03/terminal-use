@@ -30,6 +30,10 @@ use crate::render::colors::color_to_rgba;
 use crate::render::fonts::{FaceKind, FontSet};
 use crate::render::screen::{Cell, ScreenSnapshot, UnderlineStyle};
 
+/// Largest image side tu will allocate, in pixels (an RGBA image at this
+/// size on both sides is 1 GiB).
+const MAX_IMAGE_SIDE: f64 = 16384.0;
+
 /// Foreground multiplier for dim/faint (SGR 2) cells — alacritty's `DIM_FACTOR`.
 pub const DIM_FACTOR: f32 = 0.66;
 
@@ -294,14 +298,29 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
         thickness: ((config.font_size / 14.0).round() as i32).max(1),
     };
 
-    if !(geo.char_width.is_finite() && geo.char_width > 0.0 && geo.ascent.is_finite()) {
+    // Fonts are validated when resolved, so a degenerate cell here means the
+    // font size itself is out of range for this grid.
+    let width_px = (screen.cols() as f64 * geo.char_width as f64).ceil();
+    let height_px = (screen.rows() as f64 * geo.line_height as f64).ceil();
+    if !(geo.char_width.is_finite() && geo.char_width > 0.0 && geo.ascent.is_finite())
+        || !(width_px >= 1.0 && height_px >= 1.0)
+    {
         return Err(anyhow!(
-            "font has no usable advance width or line height to size cells with"
+            "font size {} px is too small to render a {}x{} screen",
+            config.font_size,
+            screen.cols(),
+            screen.rows()
+        ));
+    }
+    if width_px > MAX_IMAGE_SIDE || height_px > MAX_IMAGE_SIDE {
+        return Err(anyhow!(
+            "font size {} px would make a {width_px}x{height_px} px image (limit {MAX_IMAGE_SIDE} px per side)",
+            config.font_size
         ));
     }
 
-    let width = (screen.cols() as f32 * geo.char_width).ceil() as u32;
-    let height = (screen.rows() as f32 * geo.line_height).ceil() as u32;
+    let width = width_px as u32;
+    let height = height_px as u32;
     let mut image: RgbaImage = ImageBuffer::new(width, height);
     let full_rect = Rect::at(0, 0).of_size(width, height);
     draw_filled_rect_mut(&mut image, full_rect, Rgba([0, 0, 0, 255]));
@@ -635,6 +654,17 @@ mod tests {
         assert!(colored);
         let white = (y0..y1).any(|y| img.get_pixel(x0 + 1, y).0 == [255, 255, 255, 255]);
         assert!(!white);
+    }
+
+    #[test]
+    fn out_of_range_font_sizes_are_errors_not_panics() {
+        // 1e-45 underflows the cell width to 0 (1e-30 still renders a 1x1 image).
+        let err = shot(2, 4, b"hi").font_size(1e-45).render().unwrap_err();
+        assert!(err.to_string().contains("too small"), "{err}");
+        let err = shot(40, 120, b"hi").font_size(1000.0).render().unwrap_err();
+        assert!(err.to_string().contains("limit"), "{err}");
+        // A big-but-sane size still renders.
+        assert!(shot(2, 4, b"hi").font_size(200.0).render().is_ok());
     }
 
     #[test]

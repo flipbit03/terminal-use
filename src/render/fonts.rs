@@ -11,6 +11,9 @@
 //!    produce it); for BoldItalic also from the `--font-italic` / `--font-bold`
 //!    files (a variable `Italic[wght]` file at weight 700), with or without
 //!    `--font`;
+//!    When the face `--font` supplies as Regular is itself italic (an
+//!    `X-Italic[wght]` file), the set has an italic baseline and Bold is that
+//!    file's bold italic;
 //! 3. with no `--font`, the embedded JetBrains Mono face;
 //! 4. otherwise a stand-in built from the closest resolved face: synthetic bold
 //!    (glyph drawn twice, 1px apart) and upright "italic".
@@ -30,6 +33,11 @@ static EMBEDDED_REGULAR: &[u8] = include_bytes!("fonts/JetBrainsMono-Regular.ttf
 static EMBEDDED_BOLD: &[u8] = include_bytes!("fonts/JetBrainsMono-Bold.ttf");
 static EMBEDDED_ITALIC: &[u8] = include_bytes!("fonts/JetBrainsMono-Italic.ttf");
 static EMBEDDED_BOLD_ITALIC: &[u8] = include_bytes!("fonts/JetBrainsMono-BoldItalic.ttf");
+
+/// Bounds on a face's rendered `M` advance per px of font size (see the
+/// usability check in [`FontSet::resolve`]).
+const MIN_M_ADVANCE: f32 = 0.05;
+const MAX_M_ADVANCE: f32 = 5.0;
 
 /// Relative difference in `M` advance beyond which an override face gets a
 /// stderr warning (it will overflow or underfill the cell grid).
@@ -185,24 +193,38 @@ impl FontSet {
     /// plus any warnings (one line per face whose `M` advance differs from the
     /// regular face's by more than 5%), for the caller to print to stderr.
     pub fn resolve(paths: &FontPaths) -> Result<(Self, Vec<String>)> {
-        let mut files: [Option<Vec<u8>>; 4] = Default::default();
+        // Each distinct path is read once and kept for the life of the
+        // process; every face from it borrows those bytes (`tu screenshot`
+        // resolves fonts once, then exits). The same path under several flags
+        // shares one buffer.
+        let mut read: Vec<(&str, &'static [u8])> = Vec::new();
+        let mut files: [Option<&'static [u8]>; 4] = Default::default();
         for kind in FaceKind::ALL {
             if let Some(path) = paths.get(kind) {
-                files[kind.index()] = Some(read_font_file(kind.flag(), path)?);
+                let bytes = match read.iter().find(|(p, _)| *p == path) {
+                    Some((_, b)) => *b,
+                    None => {
+                        let b: &'static [u8] =
+                            Box::leak(read_font_file(kind.flag(), path)?.into_boxed_slice());
+                        read.push((path, b));
+                        b
+                    }
+                };
+                files[kind.index()] = Some(bytes);
             }
         }
-        Self::resolve_bytes(files)
+        Self::resolve_static(files)
     }
 
-    /// [`FontSet::resolve`] over already-read font files (indexed like
-    /// [`FaceKind::ALL`]). Errors name the flag whose file failed to parse.
+    /// [`FontSet::resolve`] over in-memory font files (indexed like
+    /// [`FaceKind::ALL`]), for tests. Errors name the flag whose file failed
+    /// to parse. The bytes are leaked, like [`FontSet::resolve`]'s.
+    #[cfg(test)]
     pub fn resolve_bytes(files: [Option<Vec<u8>>; 4]) -> Result<(Self, Vec<String>)> {
-        // Each file's bytes are kept once for the life of the process and
-        // every face from it borrows them (a `tu screenshot` resolves fonts
-        // once, then exits): a big multi-style .ttc costs its size once, not
-        // once per resolved face.
-        let files: [Option<&'static [u8]>; 4] =
-            files.map(|f| f.map(|v| &*Box::leak(v.into_boxed_slice())));
+        Self::resolve_static(files.map(|f| f.map(|v| &*Box::leak(v.into_boxed_slice()))))
+    }
+
+    fn resolve_static(files: [Option<&'static [u8]>; 4]) -> Result<(Self, Vec<String>)> {
         let regular_file = files[FaceKind::Regular.index()];
         let mut slots: [Option<Face>; 4] = Default::default();
 
@@ -262,17 +284,33 @@ impl FontSet {
 
         let faces = slots.map(|f| f.expect("every face resolved"));
         let set = FontSet { faces };
-        // The regular face sizes the cell grid; a font without a usable `M`
-        // advance or line height would make every cell 0 (or NaN) px wide.
-        let adv = m_advance_em(&set.regular().font);
-        let height = set.regular().font.height_unscaled();
-        if !(adv.is_finite() && adv > 0.0 && height.is_finite() && height > 0.0) {
-            let label = if regular_file.is_some() {
-                "--font"
-            } else {
-                "embedded font"
-            };
-            bail!("{label}: font has no usable advance width or line height to size cells with");
+        // Every real face must have a usable `M` advance and line height:
+        // the regular face sizes the cell grid (0/NaN would make every cell
+        // 0 px wide), and any face with zero vertical metrics scales glyphs
+        // to infinity (blank cells, or a panic in imageproc).
+        for kind in FaceKind::ALL {
+            let face = set.face(kind);
+            if matches!(face.source, FaceSource::StandIn(_)) {
+                continue;
+            }
+            // `adv` is the rendered `M` width per px of font size: ~0.5-0.6 for
+            // real monospace fonts. Outside [0.05, 5] the vertical metrics are
+            // degenerate (e.g. a 1-unit line height scales glyphs ~1000x:
+            // minutes of rasterizing and hundreds of MB for one screenshot).
+            let adv = m_advance_em(&face.font);
+            let height = face.font.height_unscaled();
+            let sane = (MIN_M_ADVANCE..=MAX_M_ADVANCE).contains(&adv);
+            if !(sane && height.is_finite() && height > 0.0) {
+                let label = match face.source {
+                    FaceSource::Embedded => "embedded font".to_string(),
+                    FaceSource::FromRegularFile => format!("--font ({kind:?} style)"),
+                    FaceSource::FromOtherFlag(from) => format!("{} ({kind:?} style)", from.flag()),
+                    _ => kind.flag().to_string(),
+                };
+                bail!(
+                    "{label}: font has no usable advance width or line height to size cells with"
+                );
+            }
         }
         let warnings = set.advance_warnings(regular_file.is_some());
         Ok((set, warnings))
@@ -297,11 +335,11 @@ impl FontSet {
             if !plan.provides
                 && from == FaceKind::Regular
                 && !kind.is_italic()
-                && file_is_italic(bytes)
+                && regular_face_is_italic(bytes)
             {
-                // The --font file is itself italic (e.g. `X-Italic[wght]`), so
-                // the whole set has an italic baseline: bold is that file at
-                // bold weight, not a synthetic bold of it.
+                // The face --font supplies as Regular is itself italic (e.g.
+                // `X-Italic[wght]`), so the whole set has an italic baseline:
+                // bold is that file's bold italic, not a synthetic bold.
                 plan = plan_for_style(bytes, kind.with_italic())
                     .map_err(|e| anyhow!("{flag}: {e}"))?;
             }
@@ -347,12 +385,26 @@ impl FontSet {
                     _ => kind.flag().to_string(),
                 };
                 out.push(format!(
-                    "tu: warning: {label} advance width differs from {base_label} by {:.1}%; glyphs may overflow or underfill cells",
-                    diff * 100.0
+                    "tu: warning: {label} advance width differs from {base_label} by {}%; glyphs may overflow or underfill cells",
+                    format_pct(diff * 100.0)
                 ));
             }
         }
         out
+    }
+}
+
+/// A percentage with one decimal, or two when one would hide that it's over
+/// the 5% threshold (5.02 → "5.02", not "5.0").
+fn format_pct(pct: f32) -> String {
+    let one = format!("{pct:.1}");
+    if one
+        .parse::<f32>()
+        .is_ok_and(|v| v <= ADVANCE_WARN_RATIO * 100.0)
+    {
+        format!("{pct:.2}")
+    } else {
+        one
     }
 }
 
@@ -586,9 +638,16 @@ fn plan_face(face: &ttf_parser::Face<'_>, index: u32, kind: FaceKind) -> Plan {
     }
 }
 
-/// Whether the file's first face is flagged italic/oblique (OS/2).
-fn file_is_italic(bytes: &[u8]) -> bool {
-    ttf_parser::Face::parse(bytes, 0).is_ok_and(|f| f.is_italic() || f.is_oblique())
+/// Whether the face this file supplies as Regular is flagged italic/oblique
+/// (OS/2): then the whole set has an italic baseline.
+fn regular_face_is_italic(bytes: &[u8]) -> bool {
+    // The face actually chosen for Regular (in a collection that's the
+    // upright face when there is one, not necessarily index 0).
+    let Ok(plan) = plan_for_style(bytes, FaceKind::Regular) else {
+        return false;
+    };
+    ttf_parser::Face::parse(bytes, plan.collection_index)
+        .is_ok_and(|f| f.is_italic() || f.is_oblique())
 }
 
 #[cfg(test)]
@@ -1174,6 +1233,119 @@ pub(crate) mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         // 600 units * 1.054 = 632 (rounded): 5.33%, shown as 5.3% -- not "5%".
         assert!(warnings[0].contains("by 5.3%"), "{}", warnings[0]);
+    }
+
+    #[test]
+    fn italic_first_face_in_a_collection_does_not_make_bold_italic() {
+        // [Italic, Regular, BoldItalic] with no upright Bold: Regular is the
+        // upright face, so Bold is a synthetic bold of it (step 4), never
+        // the BoldItalic face.
+        let ttc = build_ttc(&[EMBEDDED_ITALIC, EMBEDDED_REGULAR, EMBEDDED_BOLD_ITALIC]);
+        let (set, _) = FontSet::resolve_bytes(files(Some(ttc), None, None, None)).unwrap();
+        assert_eq!(set.regular().collection_index, 1);
+        let bold = set.face(FaceKind::Bold);
+        assert_eq!(bold.source, FaceSource::StandIn(FaceKind::Regular));
+        assert!(bold.synthetic_bold);
+        assert_eq!(bold.collection_index, 1);
+        assert_eq!(set.face(FaceKind::BoldItalic).collection_index, 2);
+    }
+
+    #[test]
+    fn static_os2_match_outranks_a_variable_face() {
+        // Bold: the static Bold face (exact OS/2 match) beats the variable
+        // face that could also produce bold.
+        let ttc = build_ttc(&[VARIABLE_FIXTURE, EMBEDDED_BOLD]);
+        let (set, _) = FontSet::resolve_bytes(files(Some(ttc), None, None, None)).unwrap();
+        let bold = set.face(FaceKind::Bold);
+        assert_eq!(bold.collection_index, 1);
+        assert!(bold.variation.is_empty());
+    }
+
+    /// A copy of a single-face font with every vertical metric zeroed (hhea
+    /// ascender/descender/lineGap, OS/2 typo and win metrics).
+    fn with_zero_vertical_metrics(font: &[u8]) -> Vec<u8> {
+        let mut out = font.to_vec();
+        let hhea = table_offset(font, b"hhea");
+        out[hhea + 4..hhea + 10].fill(0);
+        let os2 = table_offset(font, b"OS/2");
+        out[os2 + 68..os2 + 74].fill(0);
+        out[os2 + 74..os2 + 78].fill(0);
+        out
+    }
+
+    #[test]
+    fn zero_vertical_metrics_are_rejected_for_any_face() {
+        let flat = with_zero_vertical_metrics(EMBEDDED_BOLD);
+        let err = FontSet::resolve_bytes(files(
+            Some(all(FaceKind::Regular)),
+            Some(flat.clone()),
+            None,
+            None,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with("--font-bold: font has no usable"), "{err}");
+        let err = FontSet::resolve_bytes(files(None, None, None, Some(flat.clone())))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("--font-bold-italic: font has no usable"),
+            "{err}"
+        );
+        let err = FontSet::resolve_bytes(files(Some(flat), None, None, None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("--font: font has no usable"), "{err}");
+    }
+
+    /// A copy of a single-face font whose hhea/OS/2 line height is 1 unit.
+    fn with_one_unit_height(font: &[u8]) -> Vec<u8> {
+        let mut out = with_zero_vertical_metrics(font);
+        let hhea = table_offset(font, b"hhea");
+        out[hhea + 4..hhea + 6].copy_from_slice(&1i16.to_be_bytes());
+        let os2 = table_offset(font, b"OS/2");
+        out[os2 + 68..os2 + 70].copy_from_slice(&1i16.to_be_bytes());
+        out[os2 + 74..os2 + 76].copy_from_slice(&1u16.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn degenerate_line_height_is_rejected_not_rendered_huge() {
+        let err = FontSet::resolve_bytes(files(
+            Some(all(FaceKind::Regular)),
+            Some(with_one_unit_height(EMBEDDED_BOLD)),
+            None,
+            None,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.starts_with("--font-bold: font has no usable"), "{err}");
+    }
+
+    #[test]
+    fn same_path_under_several_flags_is_read_once() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/render/fonts/JetBrainsMono-Regular.ttf"
+        );
+        let (set, _) = FontSet::resolve(&FontPaths {
+            regular: Some(path.into()),
+            italic: Some(path.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        // Both faces borrow the very same bytes.
+        let a = set.regular().font.font_data().as_ptr();
+        let b = set.face(FaceKind::Italic).font.font_data().as_ptr();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn warning_near_the_threshold_shows_two_decimals() {
+        assert_eq!(format_pct(5.02), "5.02");
+        assert_eq!(format_pct(5.049), "5.05");
+        assert_eq!(format_pct(5.33), "5.3");
+        assert_eq!(format_pct(50.0), "50.0");
     }
 
     #[test]

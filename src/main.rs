@@ -114,7 +114,8 @@ enum Command {
         /// set. Each other style comes from its own flag, else from this file
         /// when it provides it (a variable font's weight/italic/slant axes, or
         /// a matching face in a collection), else is synthesized from it
-        /// (bold = glyph drawn twice 1px apart; italic stays upright).
+        /// (bold = glyph drawn twice 1px apart; italic stays upright). If the
+        /// face it supplies as Regular is italic, bold is its bold italic.
         /// Embedded faces are never mixed with a user --font.
         #[arg(long)]
         font: Option<String>,
@@ -288,6 +289,10 @@ fn parse_env(s: &str) -> Result<(String, String), String> {
     Ok((s[..pos].to_string(), s[pos + 1..].to_string()))
 }
 
+/// Largest accepted `--font-size`: far beyond any practical screenshot, and
+/// small enough that a normal grid can't ask for a multi-gigabyte image.
+const MAX_FONT_SIZE: f32 = 1000.0;
+
 fn parse_font_size(s: &str) -> Result<f32, String> {
     let size = s
         .parse::<f32>()
@@ -296,6 +301,11 @@ fn parse_font_size(s: &str) -> Result<f32, String> {
     if !size.is_finite() || size <= 0.0 {
         return Err(format!(
             "Invalid font size: {s:?}. Expected a finite number greater than 0"
+        ));
+    }
+    if size > MAX_FONT_SIZE {
+        return Err(format!(
+            "Invalid font size: {s:?}. Maximum is {MAX_FONT_SIZE} px"
         ));
     }
 
@@ -432,6 +442,28 @@ mod tests {
         let result =
             Cli::try_parse_from(["tu", "screenshot", "--png", "--stdout", "--font-size", "0"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn screenshot_rejects_huge_font_size() {
+        let result = Cli::try_parse_from([
+            "tu",
+            "screenshot",
+            "--png",
+            "--stdout",
+            "--font-size",
+            "1e9",
+        ]);
+        assert!(result.is_err());
+        let ok = Cli::try_parse_from([
+            "tu",
+            "screenshot",
+            "--png",
+            "--stdout",
+            "--font-size",
+            "1000",
+        ]);
+        assert!(ok.is_ok());
     }
 
     #[test]
