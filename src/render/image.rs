@@ -346,8 +346,11 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
 
     // Fonts are validated when resolved, so a degenerate cell here means the
     // font size itself is out of range for this grid.
-    let width_px = (screen.cols() as f64 * geo.char_width as f64).ceil();
-    let height_px = (screen.rows() as f64 * geo.line_height as f64).ceil();
+    // Sized in f32, exactly as v1.5.0 did (f64 rounds some sizes 1 px up,
+    // e.g. 40 rows x 21.6 px = 864 in f32 but 864.00002 -> 865 in f64);
+    // widened to f64 only for the limit checks below.
+    let width_px = (screen.cols() as f32 * geo.char_width).ceil() as f64;
+    let height_px = (screen.rows() as f32 * geo.line_height).ceil() as f64;
     if !(geo.char_width.is_finite() && geo.char_width > 0.0 && geo.ascent.is_finite())
         || !(width_px >= 1.0 && height_px >= 1.0)
     {
@@ -729,6 +732,15 @@ mod tests {
         assert!(err.to_string().contains("image"), "{err}");
         // A big-but-sane size still renders.
         assert!(shot(2, 4, b"hi").font_size(200.0).render().is_ok());
+    }
+
+    #[test]
+    fn image_size_matches_v1_5_0_rounding() {
+        // 120x40 at 18 px: line height 21.6 px. v1.5.0 (f32) made the image
+        // 864 px tall; an f64 computation rounds it up to 865 and leaves a
+        // 1 px uncovered bottom row.
+        let img = shot(40, 120, b"x").font_size(18.0).render().unwrap();
+        assert_eq!(img.height(), 864);
     }
 
     #[test]
