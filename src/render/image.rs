@@ -681,6 +681,9 @@ mod tests {
         let err = shot(40, 120, b"hi").font_size(1000.0).render().unwrap_err();
         assert!(err.to_string().contains("120x40 screen"), "{err}");
         assert!(err.to_string().contains("megapixels"), "{err}");
+        // Absurd sizes (no parser cap any more) hit the image limit cleanly.
+        let err = shot(2, 4, b"hi").font_size(1e9).render().unwrap_err();
+        assert!(err.to_string().contains("image"), "{err}");
         // A big-but-sane size still renders.
         assert!(shot(2, 4, b"hi").font_size(200.0).render().is_ok());
     }
