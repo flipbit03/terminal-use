@@ -72,10 +72,7 @@ pub async fn run_png(
     show_cursor: bool,
 ) -> Result<()> {
     // Resolve fonts first: a bad --font* path fails before touching the daemon.
-    let (fonts, warnings) = FontSet::resolve(&font_paths)?;
-    for w in warnings {
-        eprintln!("{w}");
-    }
+    let fonts = resolve_fonts(&font_paths, &mut std::io::stderr())?;
 
     ensure_daemon()?;
 
@@ -123,6 +120,16 @@ pub async fn run_png(
     screenshot.save(&path)?;
     println!("{}", path.display());
     Ok(())
+}
+
+/// Resolve the `--font*` faces, writing one line per width-mismatch warning
+/// to `warn_out` (stderr in production). Warnings never fail the render.
+fn resolve_fonts(paths: &FontPaths, warn_out: &mut impl Write) -> Result<FontSet> {
+    let (fonts, warnings) = FontSet::resolve(paths)?;
+    for w in warnings {
+        let _ = writeln!(warn_out, "{w}");
+    }
+    Ok(fonts)
 }
 
 fn build_screenshot(
@@ -182,5 +189,37 @@ mod tests {
         .unwrap();
         let png = screenshot.to_png().unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn width_mismatch_warns_on_stderr_and_still_renders() {
+        use super::resolve_fonts;
+        use crate::render::fonts::tests::with_m_advance_scaled;
+        use crate::render::fonts::FontPaths;
+
+        let dir = std::env::temp_dir().join(format!("tu-font-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fonts_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/render/fonts");
+        let bold = std::fs::read(format!("{fonts_dir}/JetBrainsMono-Bold.ttf")).unwrap();
+        let wide = dir.join("wide-bold.ttf");
+        std::fs::write(&wide, with_m_advance_scaled(&bold, 1.5)).unwrap();
+
+        let paths = FontPaths {
+            regular: Some(format!("{fonts_dir}/JetBrainsMono-Regular.ttf")),
+            bold: Some(wide.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut stderr = Vec::new();
+        let fonts = resolve_fonts(&paths, &mut stderr).unwrap();
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(stderr.starts_with("tu: warning: --font-bold advance width"));
+
+        let png = build_screenshot(b"\x1b[1mBOLD\x1b[0m ok", 2, 20, fonts, 14.0, None, false)
+            .unwrap()
+            .to_png()
+            .unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

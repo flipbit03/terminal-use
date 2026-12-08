@@ -8,7 +8,7 @@ use nix::fcntl::{fcntl, FcntlArg, FdFlag};
 use nix::libc;
 use nix::pty::{openpty, OpenptyResult};
 use nix::sys::termios;
-use nix::unistd::{chdir, close, execve, fork, setsid, ForkResult, Pid};
+use nix::unistd::{chdir, close, fork, setsid, ForkResult, Pid};
 
 use crate::daemon::protocol::TermSize;
 
@@ -177,6 +177,18 @@ pub fn spawn(
         .map(CString::new)
         .transpose()
         .context("NUL byte in cwd")?;
+    // NULL-terminated pointer arrays for execve, built here: nix's `execve`
+    // builds these Vecs itself, which would allocate in the forked child.
+    let argv: Vec<*const libc::c_char> = c_args
+        .iter()
+        .map(|a| a.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let envp: Vec<*const libc::c_char> = c_env
+        .iter()
+        .map(|e| e.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
 
     // Safety: we are about to fork. The child only makes async-signal-safe
     // calls (dup2/chdir/execve on pre-built buffers) and execs immediately.
@@ -208,8 +220,11 @@ pub fn spawn(
                 let _ = chdir(dir.as_c_str());
             }
 
-            // exec — does not return on success
-            let _ = execve(&c_path, &c_args, &c_env);
+            // exec — does not return on success. Raw libc::execve on the
+            // pre-built arrays: no allocation between fork and exec.
+            unsafe {
+                libc::execve(c_path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            }
             // _exit, not exit: atexit handlers aren't fork-safe.
             unsafe { libc::_exit(127) }
         }

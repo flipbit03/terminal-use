@@ -354,7 +354,8 @@ mod tests {
         assert!(joined.contains("\x1b[0;3m"), "italic");
         assert!(joined.contains("\x1b[0;9m"), "strike");
         assert!(joined.contains(";4:3"), "curly underline");
-        assert!(joined.contains(";58;5;196"), "underline color");
+        assert!(joined.contains(";58:5:196"), "underline color (colon form)");
+        assert!(joined.contains(";58:2::9:8:7"), "truecolor underline color");
 
         let mut reparsed = Parser::new(8, 80, 0);
         reparsed.process(joined.as_bytes());

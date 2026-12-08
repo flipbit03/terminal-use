@@ -33,8 +33,7 @@ use alacritty_terminal::term::test::TermSize as AlacSize;
 use alacritty_terminal::term::{Config as AlacConfig, Term, TermMode};
 use alacritty_terminal::vte::ansi;
 
-/// Drop-in stand-in for `vt100::Color`. Identical semantics in the SGR codepath
-/// in `daemon::session.rs`.
+/// Drop-in stand-in for `vt100::Color`, serialized by [`CellStyle::sgr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Color {
     Default,
@@ -188,7 +187,7 @@ impl CellStyle {
         push_color_sgr(&mut s, self.fg, ColorSlot::Fg);
         push_color_sgr(&mut s, self.bg, ColorSlot::Bg);
         if let Some(ul) = self.underline_color {
-            push_color_sgr(&mut s, ul, ColorSlot::Underline);
+            push_underline_color_sgr(&mut s, ul);
         }
         s.push('m');
         s
@@ -199,26 +198,22 @@ impl CellStyle {
 enum ColorSlot {
     Fg,
     Bg,
-    Underline,
 }
 
-/// Append `;<params>` selecting `color` for `slot`. `Color::Default` emits
-/// nothing: the preceding `0` already reset fg/bg to their defaults.
+/// Append `;<params>` selecting `color` as foreground or background.
+/// `Color::Default` emits nothing: the preceding `0` already reset fg/bg.
 fn push_color_sgr(s: &mut String, color: Color, slot: ColorSlot) {
     use std::fmt::Write;
     let (base, bright, ext) = match slot {
         ColorSlot::Fg => (30, 90, 38),
         ColorSlot::Bg => (40, 100, 48),
-        // Underline color has no short 8/16-color form.
-        ColorSlot::Underline => (0, 0, 58),
     };
-    let short = !matches!(slot, ColorSlot::Underline);
     match color {
         Color::Default => {}
-        Color::Idx(i) if short && i < 8 => {
+        Color::Idx(i) if i < 8 => {
             let _ = write!(s, ";{}", base + i as u16);
         }
-        Color::Idx(i) if short && i < 16 => {
+        Color::Idx(i) if i < 16 => {
             let _ = write!(s, ";{}", bright + (i as u16 - 8));
         }
         Color::Idx(i) => {
@@ -226,6 +221,24 @@ fn push_color_sgr(s: &mut String, color: Color, slot: ColorSlot) {
         }
         Color::Rgb(r, g, b) => {
             let _ = write!(s, ";{ext};2;{r};{g};{b}");
+        }
+    }
+}
+
+/// Append the SGR 58 underline color in the ITU colon form (`58:5:n`,
+/// `58:2::r:g:b`). `tu monitor` forwards these bytes to the host terminal;
+/// one that doesn't know SGR 58 ignores a colon sub-parameter group as a
+/// whole, whereas the semicolon form would be misread as separate codes
+/// (`58;5;196` → 5 = blink; `58;2;255;0;0` → 2 = dim, then 0 = reset).
+fn push_underline_color_sgr(s: &mut String, color: Color) {
+    use std::fmt::Write;
+    match color {
+        Color::Default => {}
+        Color::Idx(i) => {
+            let _ = write!(s, ";58:5:{i}");
+        }
+        Color::Rgb(r, g, b) => {
+            let _ = write!(s, ";58:2::{r}:{g}:{b}");
         }
     }
 }
@@ -850,7 +863,7 @@ mod attr_tests {
             .style();
         assert_eq!(
             style.sgr(),
-            "\x1b[0;1;2;3;4:3;7;8;9;38;5;75;48;2;1;2;3;58;5;196m"
+            "\x1b[0;1;2;3;4:3;7;8;9;38;5;75;48;2;1;2;3;58:5:196m"
         );
         assert_eq!(CellStyle::default().sgr(), "\x1b[0m");
     }

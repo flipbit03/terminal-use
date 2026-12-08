@@ -396,7 +396,9 @@ async fn main() {
     };
 
     if let Err(e) = result {
-        eprintln!("Error: {e}");
+        // {e:#} prints the whole context chain (e.g. the OS reason a
+        // --font file couldn't be read), not just the outermost message.
+        eprintln!("Error: {e:#}");
         std::process::exit(1);
     }
 }

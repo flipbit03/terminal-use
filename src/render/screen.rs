@@ -25,7 +25,7 @@ impl From<crate::emu::Color> for Color {
 /// snapshot can never silently drop an attribute the emulator tracks.
 pub use crate::emu::{CellAttrs as CellAttributes, UnderlineStyle};
 
-/// A single character cell extracted from the vt100 screen.
+/// A single character cell extracted from the emulator screen ([`crate::emu`]).
 ///
 /// Wide (CJK) characters occupy two columns. The first column holds the character
 /// content; the second is a continuation cell with `is_wide_continuation` set and an
@@ -57,7 +57,7 @@ impl Default for Cell {
     }
 }
 
-/// An owned, `Send`-safe snapshot of the vt100 emulator's visible screen.
+/// An owned, `Send`-safe snapshot of the emulator's visible screen.
 ///
 /// This is the abstraction boundary between the daemon's parser (which holds a borrowed,
 /// non-`Send` `crate::emu::Screen`) and the render pipeline. Construct via
@@ -73,7 +73,8 @@ pub struct ScreenSnapshot {
 }
 
 impl ScreenSnapshot {
-    /// Extract an owned snapshot from a borrowed vt100 screen.
+    /// Extract an owned snapshot from a borrowed emulator screen. (The name
+    /// predates the switch from `vt100` to `alacritty_terminal`.)
     ///
     /// Iterates every cell in the visible area and copies its content, colors, and
     /// attributes. Cells that the parser reports as `None` (which shouldn't happen

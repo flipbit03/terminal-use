@@ -191,20 +191,35 @@ fn fill(image: &mut RgbaImage, x0: i32, x1: i32, y0: i32, y1: i32, color: Rgba<u
     }
 }
 
-/// Draw the underline of `style` across pixel columns `[x0, x1)` of the cell
-/// whose top is `top`. Dotted/dashed/curly patterns are computed from the
-/// absolute x so they continue seamlessly across adjacent cells.
+/// Pixel bounds of one cell: columns `[x0, x1)`, rows `[top, bottom)`.
+#[derive(Clone, Copy)]
+struct CellBox {
+    x0: i32,
+    x1: i32,
+    top: i32,
+    bottom: i32,
+}
+
+/// Draw the underline of `style` inside `cell`. Dotted/dashed/curly patterns
+/// are computed from the absolute x so they continue seamlessly across
+/// adjacent cells.
 fn draw_underline(
     image: &mut RgbaImage,
     geo: &Geometry,
     style: UnderlineStyle,
-    x0: i32,
-    x1: i32,
-    top: i32,
+    cell: CellBox,
     color: Rgba<u8>,
 ) {
+    let CellBox {
+        x0,
+        x1,
+        top,
+        bottom,
+    } = cell;
     let t = geo.thickness;
-    let cell_bottom = top + geo.line_height.round() as i32;
+    // The real bottom of this row: rows sit on rounded positions, so their
+    // heights alternate by a pixel; `top + line_height.round()` can overshoot.
+    let cell_bottom = bottom;
     let baseline = top + geo.ascent.round() as i32;
     // Vertical extent of the pattern: single/dotted/dashed t, double and curly 3t.
     let extent = match style {
@@ -297,6 +312,7 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
     // Pass 2: glyphs and decorations.
     for (row_idx, row) in screen.cells().iter().enumerate() {
         let top = (row_idx as f32 * geo.line_height).round() as i32;
+        let bottom = ((row_idx + 1) as f32 * geo.line_height).round() as i32;
         for (col_idx, cell) in row.iter().enumerate() {
             // A wide character's trailing column takes its decorations from the
             // leading cell, so underline/strike span both columns.
@@ -333,12 +349,23 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
                     .underline_color
                     .map(|c| color_to_rgba(c, true))
                     .unwrap_or(fg);
-                draw_underline(&mut image, &geo, lead.attrs.underline, x0, x1, top, ul);
+                draw_underline(
+                    &mut image,
+                    &geo,
+                    lead.attrs.underline,
+                    CellBox {
+                        x0,
+                        x1,
+                        top,
+                        bottom,
+                    },
+                    ul,
+                );
             }
             if lead.attrs.strikeout {
                 let baseline = top as f32 + geo.ascent;
                 let center = (baseline - 0.3 * geo.ascent).round() as i32;
-                let y0 = center - geo.thickness / 2;
+                let y0 = (center - geo.thickness / 2).clamp(top, bottom - geo.thickness);
                 fill(&mut image, x0, x1, y0, y0 + geo.thickness, fg);
             }
         }
@@ -620,29 +647,44 @@ mod tests {
     }
 
     #[test]
-    fn decorations_stay_inside_the_cell_at_default_size() {
-        // Two rows; decorations on row 0 must not bleed into row 1.
-        for s in ["4", "4:2", "4:3", "4:4", "4:5", "9"] {
-            let mut parser = crate::emu::Parser::new(2, 4, 0);
-            parser.process(format!("\x1b[{s}m    \x1b[0m").as_bytes());
-            let img = Screenshot::new(ScreenSnapshot::from_vt100(parser.screen()))
-                .render()
-                .unwrap();
-            let row1_top = (14.0f32 * 1.2).round() as u32;
-            for y in row1_top..img.height() {
-                for x in 0..img.width() {
-                    assert_eq!(img.get_pixel(x, y).0, BLACK, "{s} bleeds at ({x},{y})");
+    fn decorations_never_bleed_into_neighbouring_rows() {
+        // Decorate the middle row of three and require rows 0 and 2 to stay
+        // pure background, across font sizes where row heights alternate.
+        let mut size = 4.0f32;
+        while size <= 40.0 {
+            for s in ["4", "4:2", "4:3", "4:4", "4:5", "9"] {
+                let mut parser = crate::emu::Parser::new(3, 4, 0);
+                parser.process(format!("\r\n\x1b[{s}m    \x1b[0m").as_bytes());
+                let img = Screenshot::new(ScreenSnapshot::from_vt100(parser.screen()))
+                    .font_size(size)
+                    .render()
+                    .unwrap();
+                let lh = size * 1.2;
+                let row1 = lh.round() as u32;
+                let row2 = (2.0 * lh).round() as u32;
+                for y in (0..row1).chain(row2..img.height()) {
+                    for x in 0..img.width() {
+                        assert_eq!(
+                            img.get_pixel(x, y).0,
+                            BLACK,
+                            "SGR {s} at {size}px bleeds into ({x},{y})"
+                        );
+                    }
                 }
             }
+            size += 0.5;
         }
     }
 
     #[test]
     fn wide_char_decorations_span_both_columns() {
-        let img = render(4, "\x1b[4m中\x1b[0m".as_bytes());
+        // Compare with and without the underline, so the check holds whether
+        // or not a glyph is drawn for the wide character (#19 fallback).
+        let plain = render(4, "中".as_bytes());
+        let underlined = render(4, "\x1b[4m中\x1b[0m".as_bytes());
         let (_, _, y0, y1) = cell_rect(1);
         assert!(
-            ink_in(&img, 1, y0, y1, BLACK) > 0,
+            ink_in(&underlined, 1, y0, y1, BLACK) > ink_in(&plain, 1, y0, y1, BLACK),
             "continuation column underlined"
         );
     }

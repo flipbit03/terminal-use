@@ -292,10 +292,13 @@ fn stand_in(from: &Face, from_kind: FaceKind, synthetic_bold: bool) -> Face {
     }
 }
 
-/// `M` advance in em units (scale-independent).
+/// Rendered `M` advance per pixel of font size, measured the way the renderer
+/// draws: ab_glyph scales by `px / (ascent - descent)`, not by unitsPerEm, so
+/// comparing em-relative advances would miss (or invent) real mismatches.
 fn m_advance_em(font: &FontArc) -> f32 {
-    let upem = font.units_per_em().unwrap_or(1000.0);
-    font.h_advance_unscaled(font.glyph_id('M')) / upem
+    use ab_glyph::ScaleFont;
+    const PX: f32 = 100.0;
+    font.as_scaled(PX).h_advance(font.glyph_id('M')) / PX
 }
 
 fn read_font_file(flag: &str, path: &str) -> Result<Vec<u8>> {
@@ -340,8 +343,9 @@ pub struct Axis {
 /// - `wght` = 700 for bold styles, 400 otherwise (set explicitly: the default
 ///   instance isn't necessarily 400), clamped to the axis range. Bold is only
 ///   *provided* when the axis max is ≥ 600.
-/// - Italic styles: `ital` = 1 if present, else `slnt` = its minimum (the most
-///   slanted). Italic is provided when either axis exists.
+/// - Italic styles: `ital` = 1 if that axis can exceed 0, else `slnt` = its
+///   minimum when that is negative (the most slanted). Italic is provided only
+///   when one of those applies; otherwise the neutral values below are used.
 /// - Non-italic styles: `ital` = 0 / `slnt` = 0, clamped.
 pub fn variation_coords(axes: &[Axis], kind: FaceKind) -> (Vec<([u8; 4], f32)>, bool) {
     let find = |tag: &[u8; 4]| axes.iter().find(|a| &a.tag == tag);
@@ -361,15 +365,20 @@ pub fn variation_coords(axes: &[Axis], kind: FaceKind) -> (Vec<([u8; 4], f32)>, 
 
     let ital = find(b"ital");
     let slnt = find(b"slnt");
-    if kind.is_italic() {
-        if let Some(a) = ital {
+    // Only axes that can actually slant count: an `ital` axis reaching 1 (any
+    // max > 0), or a `slnt` axis with a negative (clockwise, italic-like) min.
+    let ital_italic = ital.filter(|a| a.max > 0.0);
+    let slnt_italic = slnt.filter(|a| a.min < 0.0);
+    if kind.is_italic() && (ital_italic.is_some() || slnt_italic.is_some()) {
+        if let Some(a) = ital_italic {
             coords.push((*b"ital", clamp(a, 1.0)));
-        } else if let Some(a) = slnt {
+        } else if let Some(a) = slnt_italic {
             coords.push((*b"slnt", a.min));
-        } else {
-            provides = false;
         }
     } else {
+        if kind.is_italic() {
+            provides = false;
+        }
         if let Some(a) = ital {
             coords.push((*b"ital", clamp(a, 0.0)));
         }
@@ -386,7 +395,8 @@ fn is_variable(axes: &[Axis]) -> bool {
         .any(|a| matches!(&a.tag, b"wght" | b"ital" | b"slnt"))
 }
 
-/// Load `bytes` for target style `kind`:
+/// Load `bytes` for target style `kind` (variable faces *inside* a
+/// collection are used at their default instance; their axes aren't set):
 /// - collection → the face whose OS/2 bold and italic-or-oblique bits match
 ///   `kind` exactly, else index 0;
 /// - variable font → axes set per [`variation_coords`];
@@ -395,8 +405,10 @@ fn load_for_style(bytes: &[u8], kind: FaceKind) -> Result<Loaded> {
     if let Some(n) = ttf_parser::fonts_in_collection(bytes) {
         let mut chosen = None;
         for i in 0..n {
-            let face = ttf_parser::Face::parse(bytes, i)
-                .map_err(|e| anyhow!("parse font data (collection face {i}): {e}"))?;
+            // A face that fails to parse can't match; keep looking.
+            let Ok(face) = ttf_parser::Face::parse(bytes, i) else {
+                continue;
+            };
             let italic = face.is_italic() || face.is_oblique();
             if face.is_bold() == kind.is_bold() && italic == kind.is_italic() {
                 chosen = Some(i);
@@ -562,6 +574,55 @@ pub(crate) mod tests {
         }
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        ring::digest::digest(&ring::digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Every embedded/fixture font file is byte-identical to the JetBrains
+    /// Mono v2.304 release zip (`fonts/ttf/`, `fonts/variable/`, `OFL.txt`).
+    /// When updating the fonts (see CLAUDE.md), update these hashes together.
+    #[test]
+    fn embedded_files_match_the_v2_304_release_zip() {
+        for (name, bytes, sha) in [
+            (
+                "Regular",
+                EMBEDDED_REGULAR,
+                "a0bf60ef0f83c5ed4d7a75d45838548b1f6873372dfac88f71804491898d138f",
+            ),
+            (
+                "Bold",
+                EMBEDDED_BOLD,
+                "5590990c82e097397517f275f430af4546e1c45cff408bde4255dad142479dcb",
+            ),
+            (
+                "Italic",
+                EMBEDDED_ITALIC,
+                "9d0a1f7a708e6af183f1193b7e81d40da294f5c67682c085d8401c60aac8ded4",
+            ),
+            (
+                "BoldItalic",
+                EMBEDDED_BOLD_ITALIC,
+                "4039d5ce0ed225bf9c8b2c8c6436290ae2f356b7e90d70fa666227238324aa3b",
+            ),
+            (
+                "[wght] fixture",
+                VARIABLE_FIXTURE,
+                "662a196d58f1183bf2d77428b6d5283fe3f45161ab021bea4036bc98e5cac016",
+            ),
+            (
+                "OFL.txt",
+                include_bytes!("fonts/OFL.txt"),
+                "30f0c136e3c88e422d0791acd97238870f9054a9729bc34cf2ff0d4ed8cac4ad",
+            ),
+        ] {
+            assert_eq!(sha256_hex(bytes), sha, "{name}");
+        }
+    }
+
     #[test]
     fn font_only_builds_stand_ins_and_never_mixes_embedded() {
         let (set, warnings) =
@@ -696,6 +757,23 @@ pub(crate) mod tests {
             variation_coords(&[light], FaceKind::Bold),
             (vec![(*b"wght", 500.0)], false)
         );
+        // Axes that can't slant don't provide italic: ital pinned at 0, or a
+        // slnt axis with no negative range. Neutral values are still set.
+        let ital0 = axis(b"ital", 0.0, 0.0, 0.0);
+        assert_eq!(
+            variation_coords(&[wght, ital0], FaceKind::Italic),
+            (vec![(*b"wght", 400.0), (*b"ital", 0.0)], false)
+        );
+        let slnt_pos = axis(b"slnt", 0.0, 0.0, 12.0);
+        assert_eq!(
+            variation_coords(&[wght, slnt_pos], FaceKind::BoldItalic),
+            (vec![(*b"wght", 700.0), (*b"slnt", 0.0)], false)
+        );
+        // ital that can't slant falls through to a usable slnt.
+        assert_eq!(
+            variation_coords(&[ital0, slnt], FaceKind::Italic),
+            (vec![(*b"slnt", -15.0)], true)
+        );
         // No axes at all.
         assert_eq!(variation_coords(&[], FaceKind::Regular), (vec![], true));
         assert!(!variation_coords(&[], FaceKind::Bold).1);
@@ -741,35 +819,57 @@ pub(crate) mod tests {
         assert_eq!(bi.collection_index, 1);
     }
 
+    /// Offset of table `tag` in a single-face font file.
+    fn table_offset(font: &[u8], tag: &[u8; 4]) -> usize {
+        let n = u16::from_be_bytes([font[4], font[5]]) as usize;
+        (0..n)
+            .map(|t| 12 + 16 * t)
+            .find(|&rec| &font[rec..rec + 4] == tag)
+            .map(|rec| u32::from_be_bytes(font[rec + 8..rec + 12].try_into().unwrap()) as usize)
+            .expect("table present")
+    }
+
+    /// A copy of `font` whose `M` advance (the real `hmtx` advance width) is
+    /// scaled by `factor`; everything else, including the vertical metrics
+    /// that set the render scale, is untouched.
+    pub(crate) fn with_m_advance_scaled(font: &[u8], factor: f32) -> Vec<u8> {
+        let mut out = font.to_vec();
+        let face = ttf_parser::Face::parse(font, 0).unwrap();
+        let gid = face.glyph_index('M').unwrap().0 as usize;
+        let hhea = table_offset(font, b"hhea");
+        let long_metrics = u16::from_be_bytes([font[hhea + 34], font[hhea + 35]]) as usize;
+        let hmtx = table_offset(font, b"hmtx");
+        let rec = hmtx + 4 * gid.min(long_metrics - 1);
+        let adv = u16::from_be_bytes([out[rec], out[rec + 1]]);
+        let scaled = (adv as f32 * factor).round() as u16;
+        out[rec..rec + 2].copy_from_slice(&scaled.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn unparsable_collection_face_is_skipped_not_fatal() {
+        let mut ttc = build_ttc(&[EMBEDDED_REGULAR, EMBEDDED_BOLD]);
+        // Corrupt the second face's sfnt version tag: ttf-parser rejects it.
+        let dir1 = u32::from_be_bytes(ttc[16..20].try_into().unwrap()) as usize;
+        ttc[dir1..dir1 + 4].copy_from_slice(b"XXXX");
+        let (set, _) = FontSet::resolve_bytes(files(Some(ttc), None, None, None)).unwrap();
+        assert_eq!(set.regular().collection_index, 0);
+        assert_eq!(
+            set.face(FaceKind::Bold).source,
+            FaceSource::StandIn(FaceKind::Regular)
+        );
+    }
+
     #[test]
     fn mismatched_advance_warns_once_per_face_and_still_resolves() {
-        // The variable fixture is JetBrains Mono too (same advance), so build
-        // a mismatch by pairing the embedded regular with a face scaled
-        // differently: patch the bold face's unitsPerEm so its em-relative
-        // advance shrinks.
-        let mut bold = all(FaceKind::Bold);
-        let face = ttf_parser::Face::parse(&bold, 0).unwrap();
-        let upem = face.units_per_em();
-        // Find the head table and double unitsPerEm (offset 18 in head).
-        let n = u16::from_be_bytes([bold[4], bold[5]]) as usize;
-        let mut head_off = None;
-        for t in 0..n {
-            let rec = 12 + 16 * t;
-            if &bold[rec..rec + 4] == b"head" {
-                head_off = Some(u32::from_be_bytes([
-                    bold[rec + 8],
-                    bold[rec + 9],
-                    bold[rec + 10],
-                    bold[rec + 11],
-                ]) as usize);
-            }
-        }
-        let h = head_off.unwrap();
-        bold[h + 18..h + 20].copy_from_slice(&(upem * 2).to_be_bytes());
-
-        let (set, warnings) =
-            FontSet::resolve_bytes(files(Some(all(FaceKind::Regular)), Some(bold), None, None))
-                .unwrap();
+        let wide_bold = with_m_advance_scaled(EMBEDDED_BOLD, 1.5);
+        let (set, warnings) = FontSet::resolve_bytes(files(
+            Some(all(FaceKind::Regular)),
+            Some(wide_bold),
+            None,
+            None,
+        ))
+        .unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
             warnings[0]
@@ -778,6 +878,29 @@ pub(crate) mod tests {
             warnings[0]
         );
         assert_eq!(set.face(FaceKind::Bold).source, FaceSource::Flag);
+    }
+
+    #[test]
+    fn matching_rendered_width_does_not_warn() {
+        // Doubling unitsPerEm changes the em-relative advance but not the
+        // rendered width (ab_glyph scales by ascent - descent): no warning.
+        let mut bold = all(FaceKind::Bold);
+        let head = table_offset(&bold, b"head");
+        let upem = u16::from_be_bytes([bold[head + 18], bold[head + 19]]);
+        bold[head + 18..head + 20].copy_from_slice(&(upem * 2).to_be_bytes());
+        let (_, warnings) =
+            FontSet::resolve_bytes(files(Some(all(FaceKind::Regular)), Some(bold), None, None))
+                .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // And a small (3%) real difference stays under the 5% threshold.
+        let (_, warnings) = FontSet::resolve_bytes(files(
+            Some(all(FaceKind::Regular)),
+            Some(with_m_advance_scaled(EMBEDDED_BOLD, 1.03)),
+            None,
+            None,
+        ))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]
