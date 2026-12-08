@@ -107,13 +107,18 @@ def update_noto_emoji(tag: str) -> None:
     # The COLRv1 build lives in 2D/fonts/ (it was fonts/ before 2025): if the
     # download 404s, look for Noto-COLRv1.ttf in that release's tree.
     base = f"https://raw.githubusercontent.com/googlefonts/noto-emoji/{tag}/2D/fonts"
-    font = FONTS / "NotoColorEmoji-COLRv1.ttf"
-    font.write_bytes(fetch(f"{base}/Noto-COLRv1.ttf"))
-    parsed = TTFont(font, lazy=True)
+    data = fetch(f"{base}/Noto-COLRv1.ttf")
+    license_text = fetch(f"{base}/LICENSE")
+    # Check the download before it replaces the embedded font.
+    parsed = TTFont(io.BytesIO(data), lazy=True)
     if "COLR" not in parsed or parsed["COLR"].version != 1 or "GSUB" not in parsed:
-        sys.exit(f"{font}: expected a COLRv1 font with GSUB (emoji sequences)")
+        sys.exit(f"{tag}: Noto-COLRv1.ttf is not a COLRv1 font with GSUB (emoji sequences)")
+    if b"Open Font License" not in license_text:
+        sys.exit(f"{tag}: LICENSE is not the OFL")
+    font = FONTS / "NotoColorEmoji-COLRv1.ttf"
+    font.write_bytes(data)
     report(font, f"{len(cmap(parsed))} codepoints")
-    (FONTS / "NotoColorEmoji-OFL.txt").write_bytes(fetch(f"{base}/LICENSE"))
+    (FONTS / "NotoColorEmoji-OFL.txt").write_bytes(license_text)
     report(FONTS / "NotoColorEmoji-OFL.txt", "license")
 
 

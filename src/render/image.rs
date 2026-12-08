@@ -171,6 +171,10 @@ fn check_image_size(width_px: f64, height_px: f64) -> Result<(), String> {
     Ok(())
 }
 
+/// Largest scratch pixmap a color glyph is painted into (4096² px, 64 MiB);
+/// a bigger one only happens at absurd font sizes, and is skipped.
+const MAX_COLOR_GLYPH_PIXELS: i64 = 4096 * 4096;
+
 /// Largest glyph drawn, in cells per side: a glyph whose outline spans more
 /// (only from a hostile or broken font) is skipped, since rasterizing cost
 /// grows with its pixel area (a glyph scaled ~100x took minutes).
@@ -248,22 +252,33 @@ fn draw_color_glyph(
     fg: Rgba<u8>,
     faint: bool,
 ) {
-    let margin = (geo.cell_w + 1) / 2;
-    let (x0, y0) = (x - margin, top - margin);
-    let width = color.cells as i32 * geo.cell_w + 2 * margin;
-    let height = geo.cell_h + 2 * margin;
+    // The glyph's cells plus half a cell around them, clipped to the image
+    // (in i64: absurd font sizes make huge cells), and skipped beyond
+    // MAX_COLOR_GLYPH_PIXELS: the painter allocates the pixmap and a mask per
+    // clip level at that size.
+    let margin = (i64::from(geo.cell_w) + 1) / 2;
+    let (x, top) = (i64::from(x), i64::from(top));
+    let x0 = (x - margin).max(0);
+    let y0 = (top - margin).max(0);
+    let x1 = (x + color.cells as i64 * i64::from(geo.cell_w) + margin).min(image.width().into());
+    let y1 = (top + i64::from(geo.cell_h) + margin).min(image.height().into());
+    let (width, height) = (x1 - x0, y1 - y0);
+    if width <= 0 || height <= 0 || width * height > MAX_COLOR_GLYPH_PIXELS {
+        return;
+    }
     let to_px = color
         .tier
         .glyph_transform(color.glyph, color.cells, scale)
         .post_translate((x - x0) as f32, top as f32 + geo.ascent - y0 as f32);
+    let (x0, y0) = (x0 as i32, y0 as i32);
     let foreground = ttf_parser::RgbaColor::new(fg[0], fg[1], fg[2], fg[3]);
     let glyph = ttf_parser::GlyphId(color.glyph.0);
     let Some(pixmap) = crate::render::color::paint_glyph(
         color.face,
         glyph,
         to_px,
-        width.max(1) as u32,
-        height.max(1) as u32,
+        width as u32,
+        height as u32,
         foreground,
     ) else {
         return;
@@ -734,7 +749,8 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
                 cur_row,
                 &geo,
                 scale,
-                regular,
+                // From the fallback chain too: a --font may lack △.
+                fonts.pick(FaceKind::Regular, "△", false).font,
                 config.mouse_held,
             );
         }
@@ -1294,13 +1310,12 @@ mod tests {
             mid.abs() <= 2,
             "ink {x0}..{x1} not centred in {start}..{end}"
         );
-        // A flag stays inside its two (narrow) columns.
+        // A flag is one glyph across its two (narrow) columns: wider than
+        // one cell, and inside the two.
         let img = render(4, "🇧🇷".as_bytes());
         let (x0, x1) = ink_columns(&img);
-        assert!(
-            x1 <= cell_rect(1).1 + 1 && x0 + 1 >= cell_rect(0).0,
-            "{x0}..{x1}"
-        );
+        let one_cell = cell_rect(0).1 - cell_rect(0).0;
+        assert!(x1 - x0 > one_cell && x1 <= cell_rect(1).1 + 1, "{x0}..{x1}");
     }
 
     /// Pixels of `img` that are clearly colored (not grey), and the
@@ -1411,10 +1426,15 @@ mod tests {
                     .collect()
             };
             for (a, b) in [(0, 3), (1, 4), (2, 5), (0, 6)] {
+                assert!(
+                    !across(a, 0).is_empty(),
+                    "nothing drawn, col {a} at {size}px"
+                );
                 assert_eq!(across(a, 0), across(b, 0), "cols {a}/{b} at {size}px");
                 assert_eq!(across(a, 0), across(a, 3), "rows 0/3, col {a} at {size}px");
             }
             for (a, b) in [(0, 1), (2, 4), (5, 6)] {
+                assert!(!down(a, 1).is_empty(), "nothing drawn, col {a} at {size}px");
                 assert_eq!(down(a, 1), down(b, 1), "cols {a}/{b} at {size}px");
                 assert_eq!(down(a, 1), down(a, 2), "rows 1/2, col {a} at {size}px");
             }

@@ -20,6 +20,9 @@ pub struct CellRect {
     pub bottom: i32,
 }
 
+/// Largest pixmap an antialiased arc or diagonal is drawn into (one cell).
+const MAX_STROKE_PIXELS: u64 = 4096 * 4096;
+
 /// Line weights, per arm.
 const NONE: u8 = 0;
 const LIGHT: u8 = 1;
@@ -91,10 +94,21 @@ pub fn draw(image: &mut RgbaImage, c: char, cell: CellRect, fg: Rgba<u8>, light:
     }
 }
 
-fn fill(image: &mut RgbaImage, x0: i32, x1: i32, y0: i32, y1: i32, color: Rgba<u8>) {
+/// Blend `color` over `[x0, x1) x [y0, y1)`, clipped to `cell` (a cell
+/// narrower than a double line must not paint its neighbours) and the image.
+#[allow(clippy::too_many_arguments)]
+fn fill(
+    image: &mut RgbaImage,
+    cell: CellRect,
+    x0: i32,
+    x1: i32,
+    y0: i32,
+    y1: i32,
+    color: Rgba<u8>,
+) {
     let (w, h) = (image.width() as i32, image.height() as i32);
-    for y in y0.max(0)..y1.min(h) {
-        for x in x0.max(0)..x1.min(w) {
+    for y in y0.max(cell.top).max(0)..y1.min(cell.bottom).min(h) {
+        for x in x0.max(cell.x0).max(0)..x1.min(cell.x1).min(w) {
             image.get_pixel_mut(x as u32, y as u32).blend(&color);
         }
     }
@@ -112,8 +126,8 @@ fn thickness(weight: u8, light: i32) -> i32 {
 /// arms) is drawn with the other axis's arms as its perpendicular.
 fn lines(image: &mut RgbaImage, arms: u8, cell: CellRect, fg: Rgba<u8>, light: i32) {
     let [up, right, down, left] = [0, 2, 4, 6].map(|s| (arms >> s) & 3);
-    let horizontal = |a0, a1, b0, b1, image: &mut RgbaImage| fill(image, a0, a1, b0, b1, fg);
-    let vertical = |a0, a1, b0, b1, image: &mut RgbaImage| fill(image, b0, b1, a0, a1, fg);
+    let horizontal = |a0, a1, b0, b1, image: &mut RgbaImage| fill(image, cell, a0, a1, b0, b1, fg);
+    let vertical = |a0, a1, b0, b1, image: &mut RgbaImage| fill(image, cell, b0, b1, a0, a1, fg);
     let (x, y) = ((cell.x0, cell.x1), (cell.top, cell.bottom));
     axis(image, &horizontal, x, y, [left, right], [up, down], light);
     axis(image, &vertical, y, x, [up, down], [left, right], light);
@@ -167,10 +181,12 @@ fn axis(
                     (along(l), along(l) + l)
                 }
             } else if pn == DOUBLE || pp == DOUBLE {
-                if pn == DOUBLE && pp == DOUBLE {
-                    (pb, pa + l) // meets a double line passing through
+                if pn == DOUBLE && pp == DOUBLE && other == NONE {
+                    (pb, pa + l) // ends on a double line passing by (╤ ╥)
                 } else {
-                    (pa, pb + l) // closes a corner/tee of a double line
+                    // Crosses a double line (╪ ╫), or closes a corner/tee of
+                    // one (╒ ╞): run through both of its strokes.
+                    (pa, pb + l)
                 }
             } else if perp_t > 0 {
                 (along(perp_t), along(perp_t) + perp_t)
@@ -209,9 +225,9 @@ fn dashes(
         let gap = ((e - s) / 3).max(1);
         let (s, e) = (s + gap / 2, e - (gap - gap / 2));
         if horizontal {
-            fill(image, s, e, b, b + t, fg);
+            fill(image, cell, s, e, b, b + t, fg);
         } else {
-            fill(image, b, b + t, s, e, fg);
+            fill(image, cell, b, b + t, s, e, fg);
         }
     }
 }
@@ -228,6 +244,11 @@ fn stroke(
     let (Ok(pw), Ok(ph)) = (u32::try_from(w), u32::try_from(h)) else {
         return;
     };
+    // A cell this big only comes from an absurd font size: skip the curve
+    // rather than allocate a huge pixmap for it.
+    if u64::from(pw) * u64::from(ph) > MAX_STROKE_PIXELS {
+        return;
+    }
     let Some(mut pixmap) = Pixmap::new(pw, ph) else {
         return;
     };
@@ -327,7 +348,7 @@ fn block(image: &mut RgbaImage, cp: u32, cell: CellRect, fg: Rgba<u8>) {
     let (xm, ym) = (x0 + w / 2, top + h / 2);
     let from_bottom = |eighths: i32| bottom - (h * eighths + 4) / 8;
     let from_left = |eighths: i32| x0 + (w * eighths + 4) / 8;
-    let mut rect = |a: i32, b: i32, c: i32, d: i32| fill(image, a, b, c, d, fg);
+    let mut rect = |a: i32, b: i32, c: i32, d: i32| fill(image, cell, a, b, c, d, fg);
     match cp {
         0x2580 => rect(x0, x1, top, ym), // ▀
         0x2581..=0x2588 => rect(x0, x1, from_bottom(cp as i32 - 0x2580), bottom), // ▁..█
@@ -337,7 +358,7 @@ fn block(image: &mut RgbaImage, cp: u32, cell: CellRect, fg: Rgba<u8>) {
             // ░▒▓
             let alpha = [64u32, 128, 191][(cp - 0x2591) as usize];
             let shade = Rgba([fg[0], fg[1], fg[2], (fg[3] as u32 * alpha / 255) as u8]);
-            fill(image, x0, x1, top, bottom, shade);
+            fill(image, cell, x0, x1, top, bottom, shade);
         }
         0x2594 => rect(x0, x1, top, top + (h + 4) / 8), // ▔
         0x2595 => rect(x1 - (w + 4) / 8, x1, top, bottom), // ▕
@@ -477,5 +498,55 @@ mod tests {
         draw(&mut img, '░', cell, WHITE, 1);
         let v = img.get_pixel(5, 12)[0];
         assert!((60..=68).contains(&v), "░ = {v}");
+    }
+
+    #[test]
+    fn single_lines_cross_double_lines_without_a_gap() {
+        // ╪ ╫: the single line runs straight through both strokes of the
+        // double one (#34 review: it stopped at each stroke).
+        let cell = CellRect {
+            x0: 0,
+            x1: 9,
+            top: 0,
+            bottom: 24,
+        };
+        let mut img = canvas(9, 24);
+        draw(&mut img, '╪', cell, WHITE, 1);
+        let x = (0..9).find(|&x| img.get_pixel(x, 0) == &WHITE).unwrap();
+        assert!(
+            (0..24).all(|y| img.get_pixel(x, y) == &WHITE),
+            "╪ vertical broken"
+        );
+        let mut img = canvas(9, 24);
+        draw(&mut img, '╫', cell, WHITE, 1);
+        let y = (0..24).find(|&y| img.get_pixel(0, y) == &WHITE).unwrap();
+        assert!(
+            (0..9).all(|x| img.get_pixel(x, y) == &WHITE),
+            "╫ horizontal broken"
+        );
+        // ╤ still stops at the double line it hangs from: the gap between
+        // the two strokes stays dark on its vertical.
+        let mut img = canvas(9, 24);
+        draw(&mut img, '╤', cell, WHITE, 1);
+        let x = (0..9).find(|&x| img.get_pixel(x, 23) == &WHITE).unwrap();
+        assert_eq!(img.get_pixel(x, (24 - 1) / 2), &Rgba([0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn lines_stay_inside_tiny_cells() {
+        // A double line wider than its cell is clipped to the cell.
+        let mut img = canvas(6, 4);
+        let cell = CellRect {
+            x0: 2,
+            x1: 4,
+            top: 0,
+            bottom: 4,
+        };
+        draw(&mut img, '║', cell, WHITE, 1);
+        for y in 0..4 {
+            for x in [0, 1, 4, 5] {
+                assert_ne!(img.get_pixel(x, y), &WHITE, "spill at ({x},{y})");
+            }
+        }
     }
 }

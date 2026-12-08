@@ -2,7 +2,9 @@
 name = "terminal-use"
 version = "0.0.0"
 edition = "2021"
-license = "MIT"
+# The code is MIT; the fonts embedded for PNG screenshots keep their own
+# licenses (src/render/fonts/: OFL.txt, NotoColorEmoji-OFL.txt, DejaVu-LICENSE.txt).
+license = "MIT AND OFL-1.1 AND Bitstream-Vera"
 repository = "https://github.com/flipbit03/terminal-use"
 description = "Headless virtual terminal for AI agents"
 

@@ -28,6 +28,7 @@ pub fn paint_glyph(
         face,
         transforms: vec![to_px],
         outline: None,
+        outline_unclipped: false,
         clips: vec![None],
         layers: vec![(Pixmap::new(width, height)?, BlendMode::SourceOver)],
     };
@@ -43,6 +44,9 @@ struct SkiaPainter<'f> {
     transforms: Vec<Transform>,
     /// The last outlined glyph, in font units.
     outline: Option<Path>,
+    /// Whether `outline` has not been pushed as a clip: COLRv0 layers are
+    /// "outline, then paint" with no clip, and paint only that outline.
+    outline_unclipped: bool,
     /// The clip in force, innermost last. Only the root entry is `None` (no
     /// clip); a pushed clip is always a mask, empty when nothing gets through.
     clips: Vec<Option<Mask>>,
@@ -223,6 +227,7 @@ impl<'a> Painter<'a> for SkiaPainter<'_> {
             .face
             .outline_glyph(glyph_id, &mut sink)
             .and_then(|_| sink.0.finish());
+        self.outline_unclipped = true;
     }
 
     fn paint(&mut self, paint: Paint<'a>) {
@@ -233,17 +238,31 @@ impl<'a> Painter<'a> for SkiaPainter<'_> {
         let Some(rect) = Rect::from_xywh(0.0, 0.0, w as f32, h as f32) else {
             return;
         };
+        let transform = self.transform();
         let clip = self.clips.last().and_then(|c| c.as_ref());
+        let target = &mut self.layers.last_mut().expect("root layer").0;
+        if self.outline_unclipped {
+            // COLRv0 layer: fill just the outline.
+            if let Some(path) = &self.outline {
+                let sk = SkPaint {
+                    shader,
+                    anti_alias: true,
+                    ..SkPaint::default()
+                };
+                target.fill_path(path, &sk, FillRule::Winding, transform, clip);
+            }
+            return;
+        }
         let sk = SkPaint {
             shader,
             anti_alias: false,
             ..SkPaint::default()
         };
-        let target = &mut self.layers.last_mut().expect("root layer").0;
         target.fill_rect(rect, &sk, Transform::identity(), clip);
     }
 
     fn push_clip(&mut self) {
+        self.outline_unclipped = false;
         let outline = self.outline.clone();
         self.push_clip_path(outline.as_ref());
     }

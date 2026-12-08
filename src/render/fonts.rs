@@ -18,13 +18,15 @@
 //! 4. otherwise a stand-in built from the closest resolved face: synthetic bold
 //!    (glyph drawn twice, 1px apart) and upright "italic".
 //!
-//! Embedded JetBrains Mono faces are never mixed with a user `--font`:
-//! different advance widths and baselines would break the cell grid.
+//! Embedded JetBrains Mono faces never stand in for a user `--font`'s faces:
+//! different advance widths and baselines would break the cell grid. (As a
+//! fallback for characters the font lacks it is fitted to the cell, below.)
 //!
 //! Behind the four faces sits a fallback chain (#19) for characters the face
 //! lacks, used with the embedded faces and with a user `--font` alike: DejaVu
 //! Sans Mono and DejaVu Sans subsets, then Noto Color Emoji (vector color
-//! glyphs, painted by `render::color`). All come from
+//! glyphs, painted by `render::color`). Behind a user `--font`, embedded
+//! JetBrains Mono Regular comes first (the subsets only hold what it lacks). All come from
 //! `scripts/update-fallback-fonts.py`. Each is [`Fitted`] to the regular
 //! face's cell, so fallback glyphs keep the grid and share its baseline.
 //! [`FontSet::pick`] chooses, per cell, the font its text is drawn with
@@ -312,15 +314,20 @@ impl std::fmt::Debug for Fallbacks {
 }
 
 impl Fallbacks {
-    /// [`FALLBACKS`] fitted to `regular`'s cell. Empty when `regular` reports
-    /// no units-per-em to convert its metrics with.
-    fn fitted_to(regular: &FontArc) -> Result<Self> {
+    /// [`FALLBACKS`] fitted to `regular`'s cell. Behind a user `--font`
+    /// (`user_font`), embedded JetBrains Mono Regular comes first: the DejaVu
+    /// subsets only hold what JetBrains Mono lacks, so without it Cyrillic,
+    /// Greek, `✓` and the like would be missing whenever the user's font
+    /// lacks them. Empty when `regular` reports no units-per-em to convert
+    /// its metrics with.
+    fn fitted_to(regular: &FontArc, user_font: bool) -> Result<Self> {
         let Some(upem) = regular.units_per_em().filter(|u| *u > 0.0) else {
             return Ok(Self { tiers: Vec::new() });
         };
         let cell = regular.h_advance_unscaled(regular.glyph_id('M'));
-        let mut tiers = Vec::with_capacity(FALLBACKS.len());
-        for bytes in FALLBACKS {
+        let mut tiers = Vec::with_capacity(FALLBACKS.len() + 1);
+        let primary = user_font.then_some(EMBEDDED_REGULAR);
+        for bytes in primary.into_iter().chain(FALLBACKS) {
             let inner = FontRef::try_from_slice(bytes)
                 .map_err(|e| anyhow!("parse embedded fallback font: {e}"))?;
             let to_fb = inner.units_per_em().unwrap_or(upem) / upem;
@@ -332,13 +339,19 @@ impl Fallbacks {
                 advance: cell * cells * to_fb,
             };
             let fitted = [fitted(1.0), fitted(2.0)];
+            let color = ttf_parser::Face::parse(bytes, 0)
+                .ok()
+                .filter(|f| f.tables().colr.is_some());
             tiers.push(Tier {
                 fonts: fitted.clone().map(FontArc::new),
                 fitted,
-                shaper: rustybuzz::Face::from_slice(bytes, 0).filter(|f| f.tables().gsub.is_some()),
-                color: ttf_parser::Face::parse(bytes, 0)
-                    .ok()
-                    .filter(|f| f.tables().colr.is_some()),
+                // Only the emoji font shapes (sequences), never JetBrains
+                // Mono's code ligatures.
+                shaper: color
+                    .as_ref()
+                    .and_then(|_| rustybuzz::Face::from_slice(bytes, 0))
+                    .filter(|f| f.tables().gsub.is_some()),
+                color,
             });
         }
         Ok(Self { tiers })
@@ -360,7 +373,9 @@ pub struct Pick<'a> {
     pub synthetic_bold: bool,
     /// The cell's text, less any character `font` has no glyph for (so a
     /// missing variation selector or combining mark is skipped instead of
-    /// drawn as a box) — unless that would leave nothing.
+    /// drawn as a box) — unless that would leave nothing. A mark the face
+    /// lacks on a base it has is dropped, not taken from a fallback: the
+    /// subsets never hold the base, so no fallback can draw the pair.
     pub text: Cow<'a, str>,
 }
 
@@ -731,7 +746,10 @@ impl FontSet {
         }
 
         let faces = slots.map(|f| f.expect("every face resolved"));
-        let fallbacks = Fallbacks::fitted_to(&faces[FaceKind::Regular.index()].font)?;
+        let fallbacks = Fallbacks::fitted_to(
+            &faces[FaceKind::Regular.index()].font,
+            regular_file.is_some(),
+        )?;
         let set = FontSet { faces, fallbacks };
         // Every real face must have a usable `M` advance and line height:
         // the regular face sizes the cell grid (0/NaN would make every cell
@@ -2434,6 +2452,30 @@ pub(crate) mod tests {
             );
             earlier.push(font);
         }
+    }
+
+    #[test]
+    fn jetbrains_mono_backs_a_user_font() {
+        // A user --font lacking Latin/Cyrillic (here: a DejaVu subset) gets
+        // them from embedded JetBrains Mono, tier 0; the DejaVu tiers and the
+        // emoji font follow.
+        let (set, _) =
+            FontSet::resolve_bytes(files(Some(FALLBACKS[1].to_vec()), None, None, None)).unwrap();
+        assert_eq!(set.fallbacks.tiers.len(), FALLBACKS.len() + 1);
+        for text in ["A", "Ж", "✓", "≤", "α"] {
+            let pick = set.pick(FaceKind::Regular, text, false);
+            assert_eq!(tier(&set, &pick, false), Some(0), "{text}");
+        }
+        assert_eq!(
+            tier(&set, &set.pick(FaceKind::Regular, "◐", false), false),
+            Some(1)
+        );
+        assert!(set
+            .pick(FaceKind::Regular, "😀", true)
+            .tier
+            .is_some_and(|t| t.color.is_some()));
+        // The embedded set has no such tier: its own face is JetBrains Mono.
+        assert_eq!(FontSet::embedded().fallbacks.tiers.len(), FALLBACKS.len());
     }
 
     #[test]
