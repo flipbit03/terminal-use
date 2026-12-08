@@ -91,16 +91,30 @@ pub async fn stop() -> Result<()> {
     }
 
     if server::socket_path().exists() {
+        // The daemon being stopped, to wait for exactly that process: by the
+        // time it exits, a concurrent client may have started a successor
+        // and rewritten the pid file.
+        let target = holder.or_else(|| {
+            std::fs::read_to_string(server::pid_path())
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        });
         match server::send_request(&Request::Shutdown).await {
             Ok(Response::Error { message }) => anyhow::bail!("{message}"),
-            // Acknowledged: wait until the pid is gone, so chains like
+            // Acknowledged: wait until it is gone, so chains like
             // `tu daemon stop && tu run ...` can never reach the dying daemon.
             Ok(_) => {
-                if server::wait_for_daemon_exit().await {
+                let gone = match target {
+                    Some(pid) => wait_for_pid_exit(pid).await,
+                    None => server::wait_for_daemon_exit().await,
+                };
+                if gone {
                     println!("Daemon stopped.");
                     return Ok(());
                 }
-                anyhow::bail!("daemon acknowledged shutdown but did not exit within 2s")
+                anyhow::bail!("daemon acknowledged shutdown but did not exit within 3s")
             }
             // Couldn't talk to it: stop the lock holder below, if any.
             Err(_) => {}
@@ -130,6 +144,18 @@ pub async fn stop() -> Result<()> {
     let _ = std::fs::remove_file(server::pid_path());
     println!("Daemon stopped.");
     Ok(())
+}
+
+/// Wait up to 3s for `pid` to exit.
+async fn wait_for_pid_exit(pid: i32) -> bool {
+    let pid = nix::unistd::Pid::from_raw(pid);
+    for _ in 0..300 {
+        if nix::sys::signal::kill(pid, None).is_err() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
 }
 
 /// Whether `pid` runs `tu daemon start` (Linux: from /proc; elsewhere

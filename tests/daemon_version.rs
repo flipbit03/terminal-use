@@ -86,6 +86,43 @@ fn fake_daemon(dir: &Path, reply: fn(&str) -> String) -> Arc<Mutex<Vec<String>>>
 const ONE_SESSION: &str = r#"{"type":"SessionList","sessions":[{"name":"busy","pid":1,"alive":true,"exit_code":null,"size":{"cols":80,"rows":24}}]}"#;
 const NO_SESSIONS: &str = r#"{"type":"SessionList","sessions":[]}"#;
 
+/// Wait until a single `tu daemon start` process serves `dir` (Linux; a
+/// short sleep elsewhere): a transient starter exits once it sees the
+/// daemon serving.
+fn wait_for_one_daemon(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let want = format!("XDG_RUNTIME_DIR={}", dir.display());
+        let count = || {
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    let p = e.path();
+                    let cmd = std::fs::read(p.join("cmdline")).unwrap_or_default();
+                    let env = std::fs::read(p.join("environ")).unwrap_or_default();
+                    let args: Vec<&[u8]> = cmd.split(|b| *b == 0).collect();
+                    args.windows(2)
+                        .any(|w| w == [&b"daemon"[..], &b"start"[..]])
+                        && env.split(|b| *b == 0).any(|v| v == want.as_bytes())
+                })
+                .count()
+        };
+        for _ in 0..500 {
+            if count() <= 1 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("more than one daemon process for {}", dir.display());
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 fn invalid(kind: &str) -> String {
     format!(r#"{{"type":"Error","message":"Invalid request: unknown variant `{kind}`"}}"#)
 }
@@ -241,7 +278,10 @@ fn a_deleted_socket_is_rebound_and_sessions_survive() {
     let out = tu(&dir, &["list"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains("keep"));
-    // And `daemon stop` still finds and stops it, socket or not.
+    // And `daemon stop` still finds and stops it, socket or not. (First let
+    // the starter that `list` spawned while the socket was gone exit: it
+    // waits for the lock, and would take over once `stop` frees it.)
+    wait_for_one_daemon(&dir);
     std::fs::remove_file(dir.join("tu.sock")).unwrap();
     let out = tu(&dir, &["daemon", "stop"]);
     assert!(out.status.success(), "{}", stderr(&out));

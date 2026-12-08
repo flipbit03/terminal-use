@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
 use crate::daemon::manager::SessionManager;
-use crate::daemon::protocol::{is_shutting_down, Request, Response};
+use crate::daemon::protocol::{is_shutting_down, Request, Response, SHUTTING_DOWN};
 
 /// Returns the socket path for the daemon.
 pub fn socket_path() -> PathBuf {
@@ -109,9 +109,10 @@ pub fn start_daemon_background() -> Result<()> {
 /// After a daemon acknowledged a shutdown: poll until its pid is gone (it
 /// unlinks its socket before acknowledging, but the process and pid file
 /// linger a moment longer), so a follow-up request can never reach it.
-/// `false` if it is still alive after 2s.
+/// `false` if it is still alive after 3s (longer than the daemon's 500ms
+/// drain on shutdown).
 pub async fn wait_for_daemon_exit() -> bool {
-    for _ in 0..200 {
+    for _ in 0..300 {
         if !is_daemon_running() {
             return true;
         }
@@ -119,6 +120,10 @@ pub async fn wait_for_daemon_exit() -> bool {
     }
     false
 }
+
+/// The error when the daemon accepts a connection but doesn't answer.
+const HUNG: &str = "the daemon accepts connections but does not answer (hung?); \
+                    `tu daemon stop` stops it";
 
 /// What a version check against the running daemon found (#24).
 #[derive(Debug, PartialEq, Eq)]
@@ -137,7 +142,7 @@ pub enum DaemonVersion {
         was: Option<String>,
         sessions: usize,
     },
-    /// It was already shutting down, and has exited.
+    /// It was already shutting down (its socket is gone).
     Gone,
 }
 
@@ -167,11 +172,16 @@ pub fn should_upgrade(was: &Option<String>, expected: &str) -> bool {
 /// serve from now on) and, when the daemon is older and has no sessions,
 /// stop it. A daemon with sessions is never stopped: they would die with it.
 pub async fn reconcile_daemon_version(expected: &str) -> Result<DaemonVersion> {
-    let was = match send_request(&Request::Version).await? {
+    // A daemon that accepts but never answers would hang every command.
+    let version = tokio::time::timeout(Duration::from_secs(5), send_request(&Request::Version))
+        .await
+        .map_err(|_| anyhow::anyhow!(HUNG))?;
+    let was = match version? {
         Response::Version { version } if version == expected => return Ok(DaemonVersion::Current),
         Response::Version { version } => Some(version),
+        // Going away: its socket is already unlinked, and a new daemon waits
+        // on the daemon lock until it has exited.
         Response::Error { message } if is_shutting_down(&message) => {
-            wait_for_daemon_exit().await;
             return Ok(DaemonVersion::Gone);
         }
         // A daemon from before the handshake rejects the request type.
@@ -188,7 +198,6 @@ pub async fn reconcile_daemon_version(expected: &str) -> Result<DaemonVersion> {
             Response::Ok => true,
             Response::Busy { sessions } => return Ok(DaemonVersion::Stale { was, sessions }),
             Response::Error { message } if is_shutting_down(&message) => {
-                wait_for_daemon_exit().await;
                 return Ok(DaemonVersion::Gone);
             }
             other => anyhow::bail!("unexpected daemon response to ShutdownIfIdle: {other:?}"),
@@ -210,9 +219,14 @@ pub async fn reconcile_daemon_version(expected: &str) -> Result<DaemonVersion> {
             other => anyhow::bail!("unexpected daemon response to List: {other:?}"),
         }
     };
-    if !stopped || !wait_for_daemon_exit().await {
+    if !stopped {
         anyhow::bail!("the {} daemon did not shut down", describe_version(&was));
     }
+    // No need to wait for it to exit: it unlinked its socket before
+    // acknowledging, and the daemon started next waits on the daemon lock
+    // (or, for a daemon from before the lock, on its pid) until it is gone.
+    // Waiting on the pid file here could instead wait on a successor that
+    // a concurrent client already started.
     Ok(DaemonVersion::Stopped { was })
 }
 
@@ -244,6 +258,7 @@ pub async fn ensure_daemon() -> Result<()> {
             // client restarted it): start one below.
             Ok(DaemonVersion::Gone) => {}
             Err(_) if !socket_path().exists() => {}
+            Err(e) if e.to_string() == HUNG => return Err(e),
             // Otherwise let the actual request deal with the daemon as it is.
             Err(_) => return Ok(()),
         }
@@ -273,9 +288,9 @@ pub async fn request(req: &Request) -> Result<Response> {
     ensure_daemon().await?;
     match send_request(req).await {
         Err(e) if is_unreachable(&e) => {}
-        Ok(Response::Error { message }) if is_shutting_down(&message) => {
-            wait_for_daemon_exit().await;
-        }
+        // The next ensure_daemon starts a fresh daemon, which waits on the
+        // daemon lock until this one has exited.
+        Ok(Response::Error { message }) if is_shutting_down(&message) => {}
         other => return other,
     }
     ensure_daemon().await?;
@@ -396,12 +411,14 @@ pub async fn run_daemon() -> Result<()> {
                 if own.unlinked.load(Ordering::SeqCst) {
                     continue; // shutting down: the socket is gone on purpose
                 }
-                // Restore a deleted pid file (`tu daemon stop` reads it).
-                if std::fs::read_to_string(&pid_file).map_or(true, |c| c.trim() != my_pid) {
-                    let _ = std::fs::write(&pid_file, &my_pid);
-                }
                 match socket_id(&sock) {
-                    id if id == own.id() => {}
+                    // Still ours: restore a deleted pid file (`tu daemon
+                    // stop` reads it).
+                    id if id == own.id() => {
+                        if std::fs::read_to_string(&pid_file).map_or(true, |c| c.trim() != my_pid) {
+                            let _ = std::fs::write(&pid_file, &my_pid);
+                        }
+                    }
                     // Deleted (by hand, a /tmp cleaner, ...): this daemon still
                     // holds the lock, so no other can start. Bind again rather
                     // than keep running unreachable.
@@ -416,8 +433,11 @@ pub async fn run_daemon() -> Result<()> {
                 }
                 if last_idle_check.elapsed() >= Duration::from_secs(10) {
                     last_idle_check = Instant::now();
-                    let mgr = manager.lock().await;
+                    let mut mgr = manager.lock().await;
                     if mgr.session_count() == 0 && mgr.idle_duration() >= idle_timeout_dur {
+                        // Refuse new work before releasing the lock, so a Run
+                        // can't slip in and die with the daemon.
+                        mgr.handle(Request::Shutdown).await;
                         drop(mgr);
                         break;
                     }
@@ -442,7 +462,8 @@ pub async fn run_daemon() -> Result<()> {
     // sessions). Take the socket away so no new client connects (only if it
     // is still ours: a successor's is left alone), answer whatever is still
     // queued on the listener with SHUTTING_DOWN, which clients retry on a
-    // fresh daemon, and give running requests a moment to answer.
+    // fresh daemon, and give running requests a moment (500ms) to answer;
+    // a `wait` in flight notices the shutdown and answers at once.
     manager.lock().await.handle(Request::Shutdown).await;
     own.unlink_once();
     while let Ok(Ok((stream, _))) =
@@ -451,7 +472,7 @@ pub async fn run_daemon() -> Result<()> {
         spawn_handler(&mut handlers, stream);
     }
     drop(listener);
-    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
         while handlers.join_next().await.is_some() {}
     })
     .await;
@@ -507,7 +528,17 @@ async fn handle_connection(
             stable_ms,
             text_pattern,
             timeout_ms,
-        } => handle_wait(manager, &name, stable_ms, text_pattern, timeout_ms).await,
+        } => {
+            handle_wait(
+                manager,
+                &own.unlinked,
+                &name,
+                stable_ms,
+                text_pattern,
+                timeout_ms,
+            )
+            .await
+        }
         Request::Mouse {
             name,
             action,
@@ -537,7 +568,9 @@ async fn handle_connection(
     if is_shutdown {
         // Exit via the normal end of run_daemon (accept loop breaks, pid file
         // cleanup runs) instead of std::process::exit(0) here.
-        let _ = shutdown_tx.send(()).await;
+        // try_send: concurrent Shutdowns must not block on a full channel
+        // nobody reads once the accept loop has exited.
+        let _ = shutdown_tx.try_send(());
     }
 }
 
@@ -546,6 +579,7 @@ async fn handle_connection(
 /// and size, then drop the lock and poll using the `Arc<Mutex<Parser>>` directly.
 async fn handle_wait(
     manager: &Mutex<SessionManager>,
+    shutting_down: &AtomicBool,
     name: &str,
     stable_ms: Option<u64>,
     text_pattern: Option<String>,
@@ -584,6 +618,13 @@ async fn handle_wait(
     let mut stable_since: Option<Instant> = None;
 
     loop {
+        // The daemon is going away (its socket is unlinked): answer now
+        // instead of polling a killed session until the timeout.
+        if shutting_down.load(Ordering::SeqCst) {
+            return Response::Error {
+                message: SHUTTING_DOWN.into(),
+            };
+        }
         if Instant::now() >= deadline {
             return Response::Error {
                 message: "Wait timed out".into(),
