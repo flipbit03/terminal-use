@@ -23,15 +23,16 @@
 //! fallback for characters the font lacks it is fitted to the cell, below.)
 //!
 //! Behind the four faces sits a fallback chain (#19) for characters the face
-//! lacks, used with the embedded faces and with a user `--font` alike: DejaVu
-//! Sans Mono and DejaVu Sans subsets, then Noto Color Emoji (vector color
-//! glyphs, painted by `render::color`). Behind a user `--font`, embedded
-//! JetBrains Mono Regular comes first (the subsets only hold what it lacks). All come from
-//! `scripts/update-fallback-fonts.py`. Each is [`Fitted`] to the regular
-//! face's cell, so fallback glyphs keep the grid and share its baseline.
-//! [`FontSet::pick`] chooses, per cell, the font its text is drawn with
-//! (emoji presentation first); [`FontSet::shape_sequence`] combines emoji
-//! sequences spread over several cells.
+//! lacks, used with the embedded faces and with user `--font*` files alike:
+//! DejaVu Sans Mono and DejaVu Sans subsets, then Noto Color Emoji (vector
+//! color glyphs, painted by `render::color`); the three come from
+//! `scripts/update-fallback-fonts.py`. Behind a user font file, embedded
+//! JetBrains Mono Regular comes first (the subsets only hold what it lacks).
+//! Each is [`Fitted`] to the regular face's cell, so fallback glyphs keep the
+//! grid and share its baseline. [`FontSet::pick`] chooses, per cell, the font
+//! its text is drawn with (emoji presentation first);
+//! [`FontSet::shape_sequence`] combines emoji sequences spread over several
+//! cells.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -314,7 +315,7 @@ impl std::fmt::Debug for Fallbacks {
 }
 
 impl Fallbacks {
-    /// [`FALLBACKS`] fitted to `regular`'s cell. Behind a user `--font`
+    /// [`FALLBACKS`] fitted to `regular`'s cell. Behind any user font file
     /// (`user_font`), embedded JetBrains Mono Regular comes first: the DejaVu
     /// subsets only hold what JetBrains Mono lacks, so without it Cyrillic,
     /// Greek, `✓` and the like would be missing whenever the user's font
@@ -746,10 +747,10 @@ impl FontSet {
         }
 
         let faces = slots.map(|f| f.expect("every face resolved"));
-        let fallbacks = Fallbacks::fitted_to(
-            &faces[FaceKind::Regular.index()].font,
-            regular_file.is_some(),
-        )?;
+        // Any face from a user file (`--font-bold` alone too) may lack what
+        // JetBrains Mono has, so it then leads the fallback chain.
+        let user_font = files.iter().any(Option::is_some);
+        let fallbacks = Fallbacks::fitted_to(&faces[FaceKind::Regular.index()].font, user_font)?;
         let set = FontSet { faces, fallbacks };
         // Every real face must have a usable `M` advance and line height:
         // the regular face sizes the cell grid (0/NaN would make every cell
@@ -2474,6 +2475,10 @@ pub(crate) mod tests {
             .pick(FaceKind::Regular, "😀", true)
             .tier
             .is_some_and(|t| t.color.is_some()));
+        // A user --font-bold alone gets the same chain.
+        let (bold_only, _) =
+            FontSet::resolve_bytes(files(None, Some(FALLBACKS[1].to_vec()), None, None)).unwrap();
+        assert_eq!(bold_only.fallbacks.tiers.len(), FALLBACKS.len() + 1);
         // The embedded set has no such tier: its own face is JetBrains Mono.
         assert_eq!(FontSet::embedded().fallbacks.tiers.len(), FALLBACKS.len());
     }
