@@ -111,12 +111,11 @@ enum Command {
 
         /// Regular font file (TTF/OTF, variable font, or .ttc collection) for
         /// rendering (used with --png). Replaces the embedded JetBrains Mono
-        /// set. Bold/italic come from --font-bold/--font-italic/
-        /// --font-bold-italic, else from this file when it provides them (a
-        /// variable font's weight/italic/slant axes, or a matching face in a
-        /// collection), else they are synthesized from it (bold = glyph drawn
-        /// twice 1px apart; italic stays upright). Embedded faces are never
-        /// mixed with a user --font.
+        /// set. Each other style comes from its own flag, else from this file
+        /// when it provides it (a variable font's weight/italic/slant axes, or
+        /// a matching face in a collection), else is synthesized from it
+        /// (bold = glyph drawn twice 1px apart; italic stays upright).
+        /// Embedded faces are never mixed with a user --font.
         #[arg(long)]
         font: Option<String>,
 
@@ -133,9 +132,11 @@ enum Command {
         font_italic: Option<String>,
 
         /// Bold-italic font file (used with --png). Wins over every other
-        /// bold-italic source. Without it: from --font when it provides one,
-        /// else embedded JetBrains Mono BoldItalic (no --font), else synthetic
-        /// bold of the italic face (if given), else the resolved bold face.
+        /// bold-italic source. Without it: from the --font, --font-italic or
+        /// --font-bold file when one provides it (e.g. a variable italic file
+        /// at weight 700), else embedded JetBrains Mono BoldItalic (no
+        /// --font), else synthetic bold of the resolved italic face when that
+        /// is a real italic, else the resolved bold face.
         #[arg(long)]
         font_bold_italic: Option<String>,
 

@@ -171,9 +171,10 @@ impl CellStyle {
         if a.italic {
             s.push_str(";3");
         }
-        if let Some(p) = a.underline.sgr_param() {
-            s.push(';');
-            s.push_str(p);
+        // Underline is always set as plain `4` here; a non-single style is
+        // refined below.
+        if a.underline != UnderlineStyle::None {
+            s.push_str(";4");
         }
         if a.inverse {
             s.push_str(";7");
@@ -186,10 +187,30 @@ impl CellStyle {
         }
         push_color_sgr(&mut s, self.fg, ColorSlot::Fg);
         push_color_sgr(&mut s, self.bg, ColorSlot::Bg);
-        if let Some(ul) = self.underline_color {
-            push_underline_color_sgr(&mut s, ul);
-        }
         s.push('m');
+
+        // Colon sub-parameters (`4:N` styles, `58:…` underline color) go in a
+        // second CSI of their own. `tu monitor` forwards these bytes to the
+        // host terminal; one that rejects any CSI containing `:` then drops
+        // only the refinement, never the reset, colors and other attributes.
+        let mut ext: Vec<String> = Vec::new();
+        if a.underline != UnderlineStyle::Single {
+            if let Some(p) = a.underline.sgr_param() {
+                ext.push(p.to_string());
+            }
+        }
+        if let Some(ul) = self.underline_color {
+            let mut c = String::new();
+            push_underline_color_sgr(&mut c, ul);
+            if let Some(stripped) = c.strip_prefix(';') {
+                ext.push(stripped.to_string());
+            }
+        }
+        if !ext.is_empty() {
+            s.push_str("\x1b[");
+            s.push_str(&ext.join(";"));
+            s.push('m');
+        }
         s
     }
 }
@@ -863,7 +884,7 @@ mod attr_tests {
             .style();
         assert_eq!(
             style.sgr(),
-            "\x1b[0;1;2;3;4:3;7;8;9;38;5;75;48;2;1;2;3;58:5:196m"
+            "\x1b[0;1;2;3;4;7;8;9;38;5;75;48;2;1;2;3m\x1b[4:3;58:5:196m"
         );
         assert_eq!(CellStyle::default().sgr(), "\x1b[0m");
     }

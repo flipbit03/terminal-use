@@ -353,9 +353,20 @@ mod tests {
         assert!(joined.contains("\x1b[0;2m"), "dim");
         assert!(joined.contains("\x1b[0;3m"), "italic");
         assert!(joined.contains("\x1b[0;9m"), "strike");
-        assert!(joined.contains(";4:3"), "curly underline");
-        assert!(joined.contains(";58:5:196"), "underline color (colon form)");
-        assert!(joined.contains(";58:2::9:8:7"), "truecolor underline color");
+        assert!(joined.contains("\x1b[4:3m"), "curly underline, own CSI");
+        assert!(
+            joined.contains("\x1b[58:5:196m"),
+            "underline color, own CSI"
+        );
+        assert!(
+            joined.contains("\x1b[4:3;58:2::9:8:7m"),
+            "style + truecolor underline color"
+        );
+        // No colon ever shares a CSI with the reset.
+        for seq in joined.split("\x1b[").filter(|q| q.starts_with('0')) {
+            let params = seq.split('m').next().unwrap();
+            assert!(!params.contains(':'), "colon in reset CSI: {params:?}");
+        }
 
         let mut reparsed = Parser::new(8, 80, 0);
         reparsed.process(joined.as_bytes());
@@ -365,6 +376,112 @@ mod tests {
                 let b = reparsed.screen().cell(r, c).unwrap();
                 assert_eq!(a.contents(), b.contents(), "({r},{c})");
                 assert_eq!(a.style(), b.style(), "({r},{c})");
+            }
+        }
+    }
+
+    /// Deterministic xorshift PRNG, so the fuzz below is reproducible.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// One random SGR parameter list: attributes, cancels, all color forms
+    /// (both 38/48/58 separators), underline styles.
+    fn random_sgr(rng: &mut Rng) -> String {
+        let mut params = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let p = match rng.below(22) {
+                0 => "0".to_string(),
+                1 => "1".into(),
+                2 => "2".into(),
+                3 => "3".into(),
+                4 => "4".into(),
+                5 => format!("4:{}", rng.below(6)),
+                6 => "7".into(),
+                7 => "8".into(),
+                8 => "9".into(),
+                9 => ["22", "23", "24", "27", "28", "29", "39", "49", "59"][rng.below(9) as usize]
+                    .into(),
+                10 => format!("{}", 30 + rng.below(8)),
+                11 => format!("{}", 90 + rng.below(8)),
+                12 => format!("{}", 40 + rng.below(8)),
+                13 => format!("{}", 100 + rng.below(8)),
+                14 => format!("38;5;{}", rng.below(256)),
+                15 => format!("48;5;{}", rng.below(256)),
+                16 => format!(
+                    "38;2;{};{};{}",
+                    rng.below(256),
+                    rng.below(256),
+                    rng.below(256)
+                ),
+                17 => format!(
+                    "48:2::{}:{}:{}",
+                    rng.below(256),
+                    rng.below(256),
+                    rng.below(256)
+                ),
+                18 => format!("58;5;{}", rng.below(256)),
+                19 => format!(
+                    "58:2::{}:{}:{}",
+                    rng.below(256),
+                    rng.below(256),
+                    rng.below(256)
+                ),
+                20 => format!("58:5:{}", rng.below(256)),
+                _ => format!("38:5:{}", rng.below(256)),
+            };
+            params.push(p);
+        }
+        format!("\x1b[{}m", params.join(";"))
+    }
+
+    #[test]
+    fn fuzz_both_serializers_round_trip_random_sgr() {
+        let mut rng = Rng(0x7475_2d33_3020_7467);
+        for case in 0..400 {
+            let mut input = String::new();
+            for _ in 0..1 + rng.below(12) {
+                input.push_str(&random_sgr(&mut rng));
+                let text = ["ab", "X", " ", "中", "é", "zz z"][rng.below(6) as usize];
+                input.push_str(text);
+                if rng.below(8) == 0 {
+                    input.push_str("\r\n");
+                }
+            }
+            let mut original = Parser::new(6, 24, 0);
+            original.process(input.as_bytes());
+
+            let mut via_png = Parser::new(6, 24, 0);
+            via_png.process(&original.screen().contents_formatted());
+
+            let mut via_monitor = Parser::new(6, 24, 0);
+            via_monitor.process(
+                formatted_rows(&original.screen(), 6, 24)
+                    .join("\r\n")
+                    .as_bytes(),
+            );
+
+            for r in 0..6 {
+                for c in 0..24 {
+                    let o = original.screen().cell(r, c).unwrap();
+                    for (path, p) in [("png", &via_png), ("monitor", &via_monitor)] {
+                        let x = p.screen().cell(r, c).unwrap();
+                        assert_eq!(
+                            (o.contents(), o.style()),
+                            (x.contents(), x.style()),
+                            "case {case} {path} ({r},{c}) input {input:?}"
+                        );
+                    }
+                }
             }
         }
     }

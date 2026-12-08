@@ -229,12 +229,17 @@ fn draw_underline(
     // One pixel below the baseline when it fits; otherwise raised just enough
     // to stay inside the cell (decorations never bleed into the next row).
     let y = (baseline + 1).min(cell_bottom - extent).max(top);
+    // Rows only 1-2px tall can't fit a 3t pattern: clip to the row so
+    // decorations never touch a neighbouring row.
+    let clip = |image: &mut RgbaImage, xa: i32, xb: i32, ya: i32, yb: i32, c: Rgba<u8>| {
+        fill(image, xa, xb, ya.max(top), yb.min(cell_bottom), c)
+    };
     match style {
         UnderlineStyle::None => {}
-        UnderlineStyle::Single => fill(image, x0, x1, y, y + t, color),
+        UnderlineStyle::Single => clip(image, x0, x1, y, y + t, color),
         UnderlineStyle::Double => {
-            fill(image, x0, x1, y, y + t, color);
-            fill(image, x0, x1, y + 2 * t, y + 3 * t, color);
+            clip(image, x0, x1, y, y + t, color);
+            clip(image, x0, x1, y + 2 * t, y + 3 * t, color);
         }
         UnderlineStyle::Curly => {
             // Triangle wave, amplitude 2t, period 8t, line thickness t.
@@ -244,20 +249,20 @@ fn draw_underline(
                 let p = x.rem_euclid(period);
                 let off = if p < 2 * amp { p / 2 } else { (period - p) / 2 };
                 let off = off.min(amp);
-                fill(image, x, x + 1, y + off, y + off + t, color);
+                clip(image, x, x + 1, y + off, y + off + t, color);
             }
         }
         UnderlineStyle::Dotted => {
             for x in x0..x1 {
                 if (x / t).rem_euclid(2) == 0 {
-                    fill(image, x, x + 1, y, y + t, color);
+                    clip(image, x, x + 1, y, y + t, color);
                 }
             }
         }
         UnderlineStyle::Dashed => {
             for x in x0..x1 {
                 if x.rem_euclid(5 * t) < 3 * t {
-                    fill(image, x, x + 1, y, y + t, color);
+                    clip(image, x, x + 1, y, y + t, color);
                 }
             }
         }
@@ -345,9 +350,18 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
             }
 
             if lead.attrs.underline != UnderlineStyle::None {
+                // SGR 58 color, dimmed on dim cells like the fg (as alacritty
+                // does); otherwise the resolved fg (already dimmed/inverted).
                 let ul = lead
                     .underline_color
-                    .map(|c| color_to_rgba(c, true))
+                    .map(|c| {
+                        let c = color_to_rgba(c, true);
+                        if lead.attrs.dim {
+                            dim(c)
+                        } else {
+                            c
+                        }
+                    })
                     .unwrap_or(fg);
                 draw_underline(
                     &mut image,
@@ -365,8 +379,12 @@ fn render_screen(screen: &ScreenSnapshot, config: &ScreenshotConfig) -> Result<R
             if lead.attrs.strikeout {
                 let baseline = top as f32 + geo.ascent;
                 let center = (baseline - 0.3 * geo.ascent).round() as i32;
-                let y0 = (center - geo.thickness / 2).clamp(top, bottom - geo.thickness);
-                fill(&mut image, x0, x1, y0, y0 + geo.thickness, fg);
+                // Kept inside the row; `.max(top)` last so a row thinner than
+                // the line (sub-pixel font sizes) can't invert the bounds.
+                let y0 = (center - geo.thickness / 2)
+                    .min(bottom - geo.thickness)
+                    .max(top);
+                fill(&mut image, x0, x1, y0, (y0 + geo.thickness).min(bottom), fg);
             }
         }
     }
@@ -614,10 +632,21 @@ mod tests {
     }
 
     #[test]
+    fn sgr58_color_is_dimmed_on_dim_cells() {
+        let img = render(2, b"\x1b[2;4;58;2;200;200;200m \x1b[0m");
+        let (x0, _, y0, y1) = cell_rect(0);
+        assert!((y0..y1).any(|y| img.get_pixel(x0 + 1, y).0 == [132, 132, 132, 255]));
+    }
+
+    #[test]
     fn strikethrough_sits_in_the_middle_band() {
-        let img = render(2, b"\x1b[9m \x1b[0m");
-        let (_, _, y0, y1) = cell_rect(0);
+        let img = render(2, b"\x1b[9;38;2;10;200;30m \x1b[0m");
+        let (x0, _, y0, y1) = cell_rect(0);
         let h = y1 - y0;
+        assert!(
+            (y0..y1).any(|y| img.get_pixel(x0 + 1, y).0 == [10, 200, 30, 255]),
+            "strike drawn in the fg color"
+        );
         assert!(ink_in(&img, 0, y0 + h / 4, y0 + 3 * h / 4, BLACK) > 0);
         assert_eq!(ink_in(&img, 0, y0, y0 + h / 4, BLACK), 0);
         assert_eq!(ink_in(&img, 0, y0 + 3 * h / 4, y1, BLACK), 0);
@@ -650,7 +679,8 @@ mod tests {
     fn decorations_never_bleed_into_neighbouring_rows() {
         // Decorate the middle row of three and require rows 0 and 2 to stay
         // pure background, across font sizes where row heights alternate.
-        let mut size = 4.0f32;
+        // Includes sub-pixel and 1-2px rows (no panic, no bleed).
+        let mut size = 0.5f32;
         while size <= 40.0 {
             for s in ["4", "4:2", "4:3", "4:4", "4:5", "9"] {
                 let mut parser = crate::emu::Parser::new(3, 4, 0);
