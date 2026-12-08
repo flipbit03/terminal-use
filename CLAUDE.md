@@ -36,6 +36,17 @@ CLI client → Unix socket (JSON-over-newline) → background daemon → per-ses
 - Commands that don't need the daemon (usage, self update) are handled before daemon connection.
 - Default terminal size: 120x40, TERM=xterm-256color, COLORTERM=truecolor (overridable via `--env COLORTERM=...`).
 
+## Embedded fonts: keep them current
+
+The PNG renderer embeds JetBrains Mono from `src/render/fonts/` (OFL, `OFL.txt` alongside). Whenever you start work on a feature or fix, check whether JetBrains Mono has a newer **tagged release** than the embedded one:
+
+```bash
+gh release view -R JetBrains/JetBrainsMono --json tagName --jq .tagName        # latest release, e.g. v2.304
+fc-query src/render/fonts/JetBrainsMono-Regular.ttf | grep fontversion          # embedded (fontversion / 65536 ≈ version)
+```
+
+Only tagged releases count. Ignore font builds that exist only on the repo's `master`; those report a higher `fontversion` than the release (v2.304 = `150995`, a master build = `151060`). When in doubt, compare sha256 against the files in the release zip. If a newer release exists, offer the user an update right away and do it in the same PR you're already working on. Update every embedded face together (from the release zip's `fonts/ttf/`) so they all stay on one version, and refresh `OFL.txt` if it changed.
+
 ## Git Commits
 
 - Do NOT include `Co-Authored-By` attribution in commits
