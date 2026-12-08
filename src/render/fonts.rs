@@ -34,6 +34,10 @@ static EMBEDDED_BOLD: &[u8] = include_bytes!("fonts/JetBrainsMono-Bold.ttf");
 static EMBEDDED_ITALIC: &[u8] = include_bytes!("fonts/JetBrainsMono-Italic.ttf");
 static EMBEDDED_BOLD_ITALIC: &[u8] = include_bytes!("fonts/JetBrainsMono-BoldItalic.ttf");
 
+/// The embedded Regular face, for other modules' tests.
+#[cfg(test)]
+pub(crate) static EMBEDDED_FOR_TESTS: &[u8] = EMBEDDED_REGULAR;
+
 /// Bounds on a face's rendered `M` advance per px of font size (see the
 /// usability check in [`FontSet::resolve`]).
 const MIN_M_ADVANCE: f32 = 0.05;
@@ -662,7 +666,7 @@ fn is_variable(axes: &[Axis]) -> bool {
 ///   class. The chosen face is then planned like a single file;
 /// - variable font → axes set per [`variation_coords`];
 /// - plain file → as is.
-fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
+fn plan_for_style(bytes: &'static [u8], kind: FaceKind) -> Result<Plan> {
     if let Some(n) = ttf_parser::fonts_in_collection(bytes) {
         // Never trust the header's face count: each face needs a 4-byte
         // offset after the 12-byte header. A count the file can't hold (e.g.
@@ -676,11 +680,10 @@ fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
         if n > MAX_COLLECTION_FACES {
             bail!("parse font data: font collection lists {n} faces; at most {MAX_COLLECTION_FACES} are supported");
         }
-        // Parse every face once; both ranking passes below reuse them.
-        let faces: Vec<(u32, ttf_parser::Face<'_>)> = (0..n)
-            // A face that fails to parse can't match; skip it.
-            .filter_map(|i| ttf_parser::Face::parse(bytes, i).ok().map(|f| (i, f)))
-            .collect();
+        // Parse every face once per file (cached across the ~8 plans one
+        // resolve makes); both ranking passes below reuse them.
+        let faces = collection_faces(bytes, n);
+        let faces = faces.as_slice();
         // Other styles stay in the family of the face chosen for Regular:
         // in a collection mixing families (Sans + Sans Mono, or Noto CJK's
         // proportional and Mono families), a bold from another family would
@@ -688,15 +691,15 @@ fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
         let family = if kind == FaceKind::Regular {
             None
         } else {
-            rank_faces(&faces, FaceKind::Regular, None).and_then(|(_, i)| {
+            rank_faces(faces, FaceKind::Regular, None).and_then(|(_, i)| {
                 faces
                     .iter()
                     .find(|(j, _)| *j == i)
                     .and_then(|(_, f)| family_name(f))
             })
         };
-        let best = rank_faces(&faces, kind, family.as_deref());
-        let Some(((tier, _, _), index)) = best else {
+        let best = rank_faces(faces, kind, family.as_deref());
+        let Some(((tier, ..), index)) = best else {
             bail!("parse font data: no face in the collection parses");
         };
         let face = ttf_parser::Face::parse(bytes, index)
@@ -751,21 +754,51 @@ fn family_name(face: &ttf_parser::Face<'_>) -> Option<String> {
     find(ttf_parser::name_id::TYPOGRAPHIC_FAMILY).or_else(|| find(ttf_parser::name_id::FAMILY))
 }
 
+type ParsedFaces = std::rc::Rc<Vec<(u32, ttf_parser::Face<'static>)>>;
+
+thread_local! {
+    /// Parsed faces per collection file, keyed by the (leaked, never freed)
+    /// buffer's address and length.
+    static COLLECTION_FACES: std::cell::RefCell<Vec<((usize, usize), ParsedFaces)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Every parseable face of a collection (faces that fail to parse are
+/// skipped: they can't match), parsed once per file.
+fn collection_faces(bytes: &'static [u8], n: u32) -> ParsedFaces {
+    let key = (bytes.as_ptr() as usize, bytes.len());
+    COLLECTION_FACES.with(|cache| {
+        if let Some((_, faces)) = cache.borrow().iter().find(|(k, _)| *k == key) {
+            return faces.clone();
+        }
+        let faces: ParsedFaces = std::rc::Rc::new(
+            (0..n)
+                .filter_map(|i| ttf_parser::Face::parse(bytes, i).ok().map(|f| (i, f)))
+                .collect(),
+        );
+        cache.borrow_mut().push((key, faces.clone()));
+        faces
+    })
+}
+
+/// `(tier, proportional, width-class distance, weight distance)`: lower wins.
+type FaceRank = (u8, u8, u8, i32);
+
 /// Rank a collection's parsed faces for `kind` and return the best
-/// `((tier, proportional, weight distance), index)`: tier 0 an exact OS/2
+/// `(rank, index)`: tier 0 an exact OS/2
 /// bold/italic match, tier 1 a variable face whose axes can produce the
 /// style, tier 2 anything (the fallback when nothing provides it); tiers 0
 /// and 1 only within `family` when given. Within a tier: monospace first (a
-/// CJK collection often lists its proportional family first), then the
-/// closest weight class to 400/700 (a multi-weight collection has
+/// CJK collection often lists its proportional family first), then normal
+/// width, then the closest weight class to 400/700 (a multi-weight collection has
 /// Thin/Light/Medium faces whose bold bit is clear too).
 fn rank_faces(
     faces: &[(u32, ttf_parser::Face<'_>)],
     kind: FaceKind,
     family: Option<&str>,
-) -> Option<((u8, u8, i32), u32)> {
+) -> Option<(FaceRank, u32)> {
     let target = if kind.is_bold() { 700 } else { 400 };
-    let mut best: Option<((u8, u8, i32), u32)> = None;
+    let mut best: Option<(FaceRank, u32)> = None;
     for (i, face) in faces {
         // Family is only looked up when filtering (name tables can be big).
         let same_family = match family {
@@ -780,8 +813,10 @@ fn rank_faces(
             2
         };
         let proportional = u8::from(!is_monospace(face));
+        // Normal width (class 5) before Condensed/Expanded siblings.
+        let width = (face.width().to_number() as i32 - 5).unsigned_abs() as u8;
         let dist = (face.weight().to_number() as i32 - target).abs();
-        let rank = (tier, proportional, dist);
+        let rank = (tier, proportional, width, dist);
         if best.is_none_or(|(b, _)| rank < b) {
             best = Some((rank, *i));
         }
@@ -828,7 +863,7 @@ fn plan_face(face: &ttf_parser::Face<'_>, index: u32, kind: FaceKind) -> Plan {
 
 /// Whether the face this file supplies as Regular is flagged italic/oblique
 /// (OS/2): then the whole set has an italic baseline.
-fn regular_face_is_italic(bytes: &[u8]) -> bool {
+fn regular_face_is_italic(bytes: &'static [u8]) -> bool {
     // The face actually chosen for Regular (in a collection that's the
     // upright face when there is one, not necessarily index 0).
     let Ok(plan) = plan_for_style(bytes, FaceKind::Regular) else {
@@ -1657,6 +1692,139 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("at most 4096 are supported"), "{err}");
+    }
+
+    /// Rebuild a single-face font with table `tag` set to `data` (added, or
+    /// replacing an existing one). Checksums aren't recomputed (ttf-parser
+    /// doesn't check them).
+    pub(crate) fn with_table(font: &[u8], tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let be16 = |o: usize| u16::from_be_bytes([font[o], font[o + 1]]);
+        let be32 = |o: usize| u32::from_be_bytes(font[o..o + 4].try_into().unwrap());
+        let n = be16(4) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..n)
+            .map(|t| {
+                let rec = 12 + 16 * t;
+                let (off, len) = (be32(rec + 8) as usize, be32(rec + 12) as usize);
+                (
+                    font[rec..rec + 4].try_into().unwrap(),
+                    font[off..off + len].to_vec(),
+                )
+            })
+            .filter(|(t, _)| t != tag)
+            .collect();
+        tables.push((*tag, data.to_vec()));
+        tables.sort_by_key(|a| a.0);
+        let count = tables.len();
+        let pow2 = 1usize << (usize::BITS - 1 - count.leading_zeros());
+        let mut out = font[0..4].to_vec();
+        out.extend_from_slice(&(count as u16).to_be_bytes());
+        out.extend_from_slice(&((pow2 * 16) as u16).to_be_bytes());
+        out.extend_from_slice(&(pow2.trailing_zeros() as u16).to_be_bytes());
+        out.extend_from_slice(&((count * 16 - pow2 * 16) as u16).to_be_bytes());
+        let mut offset = 12 + 16 * count;
+        let mut body = Vec::new();
+        for (t, d) in &tables {
+            out.extend_from_slice(t);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(d.len() as u32).to_be_bytes());
+            body.extend_from_slice(d);
+            while body.len() % 4 != 0 {
+                body.push(0);
+            }
+            offset = 12 + 16 * count + body.len();
+        }
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// A legacy `kern` table (format 0) with the given pairs.
+    fn kern_table(pairs: &[(u16, u16, i16)]) -> Vec<u8> {
+        let mut pairs = pairs.to_vec();
+        pairs.sort();
+        let n = pairs.len() as u16;
+        let mut t = Vec::new();
+        for v in [0u16, 1] {
+            t.extend_from_slice(&v.to_be_bytes()); // version, nTables
+        }
+        // Subtable: version 0, length, coverage 1 (horizontal, format 0),
+        // nPairs, then binary-search fields (unused by ttf-parser).
+        for v in [0u16, 14 + 6 * n, 1, n, 6, 0, 0] {
+            t.extend_from_slice(&v.to_be_bytes());
+        }
+        for (l, r, v) in pairs {
+            t.extend_from_slice(&l.to_be_bytes());
+            t.extend_from_slice(&r.to_be_bytes());
+            t.extend_from_slice(&v.to_be_bytes());
+        }
+        t
+    }
+
+    /// JetBrains Mono Regular with a hostile kern pair between `e` and
+    /// U+0301, in both orders (imageproc 0.27 looks pairs up reversed).
+    pub(crate) fn hostile_kern_font() -> Vec<u8> {
+        let face = ttf_parser::Face::parse(EMBEDDED_REGULAR, 0).unwrap();
+        let e = face.glyph_index('e').unwrap().0;
+        let acute = face.glyph_index('\u{301}').unwrap().0;
+        with_table(
+            EMBEDDED_REGULAR,
+            b"kern",
+            &kern_table(&[(e, acute, -30000), (acute, e, -30000)]),
+        )
+    }
+
+    #[test]
+    fn hostile_kern_pair_is_neutralized() {
+        let font = hostile_kern_font();
+        // The crafted table really kerns without the wrapper...
+        let raw = FontRef::try_from_slice(&font).unwrap();
+        let (e, acute) = (raw.glyph_id('e'), raw.glyph_id('\u{301}'));
+        assert_eq!(raw.kern_unscaled(e, acute), -30000.0);
+        // ...and the resolved face doesn't.
+        let (set, _) = FontSet::resolve_bytes(files(Some(font), None, None, None)).unwrap();
+        assert_eq!(set.regular().font.kern_unscaled(e, acute), 0.0);
+    }
+
+    /// A `name` table with `filler` copyright records, then a family record.
+    fn name_table_with_family_after(filler: usize, family: &str) -> Vec<u8> {
+        let fam: Vec<u8> = family.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let count = filler + 1;
+        let mut t = Vec::new();
+        for v in [0u16, count as u16, (6 + 12 * count) as u16] {
+            t.extend_from_slice(&v.to_be_bytes());
+        }
+        for _ in 0..filler {
+            for v in [3u16, 1, 0x409, 0, 0, 0] {
+                t.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        for v in [3u16, 1, 0x409, 1, fam.len() as u16, 0] {
+            t.extend_from_slice(&v.to_be_bytes());
+        }
+        t.extend_from_slice(&fam);
+        t
+    }
+
+    #[test]
+    fn family_lookup_scans_a_bounded_number_of_name_records() {
+        let near = with_table(
+            EMBEDDED_REGULAR,
+            b"name",
+            &name_table_with_family_after(10, "Near"),
+        );
+        assert_eq!(
+            family_name(&ttf_parser::Face::parse(&near, 0).unwrap()).as_deref(),
+            Some("Near")
+        );
+        let far = with_table(
+            EMBEDDED_REGULAR,
+            b"name",
+            &name_table_with_family_after(MAX_NAME_RECORDS + 10, "Far"),
+        );
+        assert_eq!(
+            family_name(&ttf_parser::Face::parse(&far, 0).unwrap()),
+            None
+        );
     }
 
     #[test]

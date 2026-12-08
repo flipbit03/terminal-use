@@ -20,7 +20,7 @@ COMMANDS:
   status                          Session info: pid, alive/exited, exit code, size
 
   screenshot                      Capture the terminal screen as text
-    --png                           PNG; colors, bold/italic/dim/inverse/hidden/strike/underline
+    --png                           PNG; colors, bold/italic/dim/inverse/hidden/strike, underline styles+color
     --output <file>                 Output file path (default: auto temp file)
     --stdout                        Write PNG bytes to stdout (with --png)
     --font <path>                   Font file (bundled: JetBrains Mono; more: --help)

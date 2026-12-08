@@ -311,8 +311,11 @@ fn cell_from_alac(c: &AlacCell) -> Cell {
 
     // A cell whose `c` is `' '` and which has no zero-width characters reads
     // as "empty" to the rest of tu (matches vt100's `cell.contents().is_empty()`
-    // behaviour). Encode that by emitting an empty string.
-    let mut contents = if c.c == ' ' && !flags.contains(AlacFlags::WIDE_CHAR) {
+    // behaviour). Encode that by emitting an empty string. With zero-width
+    // characters the base space is kept: re-emitting a bare mark would attach
+    // it to the previous cell and shift the rest of the row left by one.
+    let has_zerowidth = c.zerowidth().is_some_and(|zw| !zw.is_empty());
+    let mut contents = if c.c == ' ' && !flags.contains(AlacFlags::WIDE_CHAR) && !has_zerowidth {
         String::new()
     } else {
         let mut s = String::new();
@@ -491,14 +494,10 @@ impl<'a> Screen<'a> {
                 if cell.flags.contains(AlacFlags::WIDE_CHAR_SPACER) {
                     continue;
                 }
-                if cell.c == ' ' {
-                    buf.push(' ');
-                } else {
-                    buf.push(cell.c);
-                    if let Some(zw) = cell.zerowidth() {
-                        for ch in zw {
-                            buf.push(*ch);
-                        }
+                buf.push(cell.c);
+                if let Some(zw) = cell.zerowidth() {
+                    for ch in zw {
+                        buf.push(*ch);
                     }
                 }
             }
@@ -887,6 +886,24 @@ mod attr_tests {
             "\x1b[0;1;2;3;4;7;8;9;38;5;75;48;2;1;2;3m\x1b[4:3;58:5:196m"
         );
         assert_eq!(CellStyle::default().sgr(), "\x1b[0m");
+    }
+
+    #[test]
+    fn zero_width_mark_on_a_blank_cell_keeps_the_row_aligned() {
+        // `ab ` + combining acute on the space, then red `XY`: after the
+        // round trip `X` must still be in column 3 (it shifted to 2 when the
+        // base space was dropped).
+        for mark in ["\u{301}", "\u{200b}"] {
+            let original = parse(format!("ab {mark}\x1b[41mXY\x1b[0m|").as_bytes());
+            let blank = original.screen().cell(0, 2).unwrap();
+            assert_eq!(blank.contents(), format!(" {mark}"));
+            let mut reparsed = Parser::new(8, 80, 0);
+            reparsed.process(&original.screen().contents_formatted());
+            assert_eq!(style_grid(&original), style_grid(&reparsed), "{mark:?}");
+            let x = reparsed.screen().cell(0, 3).unwrap();
+            assert_eq!(x.contents(), "X");
+            assert_eq!(x.bgcolor(), Color::Idx(1));
+        }
     }
 
     #[test]
