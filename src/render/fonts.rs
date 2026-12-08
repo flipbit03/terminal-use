@@ -9,7 +9,8 @@
 //! 2. that style taken from the `--font` file itself, when the file *provides*
 //!    it (a collection with a matching face, or a variable font whose axes can
 //!    produce it); for BoldItalic also from the `--font-italic` / `--font-bold`
-//!    files (a variable `Italic[wght]` file at weight 700);
+//!    files (a variable `Italic[wght]` file at weight 700), with or without
+//!    `--font`;
 //! 3. with no `--font`, the embedded JetBrains Mono face;
 //! 4. otherwise a stand-in built from the closest resolved face: synthetic bold
 //!    (glyph drawn twice, 1px apart) and upright "italic".
@@ -23,7 +24,7 @@
 use std::path::Path;
 
 use ab_glyph::{Font, FontArc, FontVec, VariableFont};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 
 static EMBEDDED_REGULAR: &[u8] = include_bytes!("fonts/JetBrainsMono-Regular.ttf");
 static EMBEDDED_BOLD: &[u8] = include_bytes!("fonts/JetBrainsMono-Bold.ttf");
@@ -203,36 +204,12 @@ impl FontSet {
                     plan.build(bytes, FaceSource::Flag)
                         .map_err(|e| anyhow!("{flag}: {e}"))?,
                 )
+            } else if let Some(face) = Self::from_other_file(&files, kind)? {
+                // Step 2: the style from another given file that provides it.
+                Some(face)
             } else if regular_file.is_some() {
-                // Step 2: the style from a given file that provides it: the
-                // --font file, and for BoldItalic also the --font-italic and
-                // --font-bold files (variable families ship italics as a
-                // separate `Italic[wght]` file).
-                let mut candidates = vec![FaceKind::Regular];
-                if kind == FaceKind::BoldItalic {
-                    candidates.extend([FaceKind::Italic, FaceKind::Bold]);
-                }
-                let mut found = None;
-                for from in candidates {
-                    let Some(bytes) = files[from.index()].as_deref() else {
-                        continue;
-                    };
-                    let flag = from.flag();
-                    let plan = plan_for_style(bytes, kind).map_err(|e| anyhow!("{flag}: {e}"))?;
-                    if plan.provides {
-                        let source = if from == FaceKind::Regular {
-                            FaceSource::FromRegularFile
-                        } else {
-                            FaceSource::FromOtherFlag(from)
-                        };
-                        found = Some(
-                            plan.build(bytes, source)
-                                .map_err(|e| anyhow!("{flag}: {e}"))?,
-                        );
-                        break;
-                    }
-                }
-                found
+                // --font is set but nothing provides this style: step 4.
+                None
             } else {
                 // Step 3: no --font at all → embedded JetBrains Mono.
                 Some(Face {
@@ -276,6 +253,37 @@ impl FontSet {
         let set = FontSet { faces };
         let warnings = set.advance_warnings(regular_file.is_some());
         Ok((set, warnings))
+    }
+
+    /// Step 2: `kind` taken from another given file that *provides* it: the
+    /// `--font` file, and for BoldItalic also the `--font-italic` and
+    /// `--font-bold` files (variable families ship italics as a separate
+    /// `Italic[wght]` file). Consulted whether or not `--font` is set, so
+    /// `--font-italic X[wght]` alone also yields X's real bold-italic.
+    fn from_other_file(files: &[Option<Vec<u8>>; 4], kind: FaceKind) -> Result<Option<Face>> {
+        let mut candidates = vec![FaceKind::Regular];
+        if kind == FaceKind::BoldItalic {
+            candidates.extend([FaceKind::Italic, FaceKind::Bold]);
+        }
+        for from in candidates {
+            let Some(bytes) = files[from.index()].as_deref() else {
+                continue;
+            };
+            let flag = from.flag();
+            let plan = plan_for_style(bytes, kind).map_err(|e| anyhow!("{flag}: {e}"))?;
+            if plan.provides {
+                let source = if from == FaceKind::Regular {
+                    FaceSource::FromRegularFile
+                } else {
+                    FaceSource::FromOtherFlag(from)
+                };
+                return Ok(Some(
+                    plan.build(bytes, source)
+                        .map_err(|e| anyhow!("{flag}: {e}"))?,
+                ));
+            }
+        }
+        Ok(None)
     }
 
     /// One warning per non-synthetic face whose `M` advance differs from the
@@ -414,13 +422,9 @@ pub fn variation_coords(
     // max > 0), or a `slnt` axis with a negative (clockwise, italic-like) min.
     let ital_italic = ital.filter(|a| a.max > 0.0);
     let slnt_italic = slnt.filter(|a| a.min < 0.0);
-    if face_italic {
+    if kind.is_italic() && face_italic {
         // An italic variable file (e.g. `JetBrainsMono-Italic[wght].ttf`) is
-        // italic by design: it provides the italic styles via its weight
-        // axis, and can't produce upright ones.
-        if !kind.is_italic() {
-            provides = false;
-        }
+        // italic by design: only its weight axis needs setting.
     } else if kind.is_italic() && (ital_italic.is_some() || slnt_italic.is_some()) {
         if let Some(a) = ital_italic {
             coords.push((*b"ital", clamp(a, 1.0)));
@@ -428,7 +432,10 @@ pub fn variation_coords(
             coords.push((*b"slnt", a.min));
         }
     } else {
-        if kind.is_italic() {
+        // Upright styles, or an italic style this file can't produce. An
+        // italic-flagged file never provides an upright style, but its
+        // ital/slnt axes are still set neutral (#30: non-italic → 0).
+        if kind.is_italic() || face_italic {
             provides = false;
         }
         if let Some(a) = ital {
@@ -455,6 +462,14 @@ fn is_variable(axes: &[Axis]) -> bool {
 /// - plain file → as is.
 fn plan_for_style(bytes: &[u8], kind: FaceKind) -> Result<Plan> {
     if let Some(n) = ttf_parser::fonts_in_collection(bytes) {
+        // Never trust the header's face count: each face needs a 4-byte
+        // offset after the 12-byte header. A count the file can't hold (e.g.
+        // u32::MAX) is rejected up front: probing it would loop for seconds,
+        // and ttf-parser itself asserts on such headers.
+        let room = bytes.len().saturating_sub(12) / 4;
+        if n == 0 || n as usize > room {
+            bail!("parse font data: font collection header claims {n} faces but the file holds at most {room}");
+        }
         // Among faces whose bold/italic bits match, prefer the weight class
         // closest to 400 (regular styles) or 700 (bold styles): a
         // multi-weight collection has Thin/Light/Medium faces whose bold bit
@@ -714,6 +729,13 @@ pub(crate) mod tests {
             let face = set.face(kind);
             assert_eq!(face.source, FaceSource::Flag, "{kind:?}");
             assert!(!face.synthetic_bold);
+            // Each slot holds the file given for it (no swapped slots).
+            let expected = FontArc::try_from_slice(kind.embedded_bytes()).unwrap();
+            assert!(same_font(&face.font, &expected), "{kind:?}");
+            for other in FaceKind::ALL.into_iter().filter(|&o| o != kind) {
+                let other_font = FontArc::try_from_slice(other.embedded_bytes()).unwrap();
+                assert!(!same_font(&face.font, &other_font), "{kind:?} vs {other:?}");
+            }
         }
         let reg = ink(&set.regular().font, 'M');
         assert!(ink(&set.face(FaceKind::Bold).font, 'M') > reg);
@@ -943,6 +965,49 @@ pub(crate) mod tests {
         );
         assert!(!variation_coords(&[wght], FaceKind::Regular, true).1);
         assert!(!variation_coords(&[wght], FaceKind::Bold, true).1);
+        // Upright styles from an italic-flagged file still get neutral
+        // ital/slnt coordinates (but aren't provided).
+        let slnt = axis(b"slnt", -12.0, -12.0, 0.0);
+        assert_eq!(
+            variation_coords(&[wght, slnt], FaceKind::Regular, true),
+            (vec![(*b"wght", 400.0), (*b"slnt", 0.0)], false)
+        );
+    }
+
+    #[test]
+    fn variable_italic_file_without_font_supplies_bold_italic() {
+        // --font-italic alone: BoldItalic follows the italic family instead
+        // of falling back to embedded JetBrains Mono BoldItalic.
+        let (set, _) = FontSet::resolve_bytes(files(
+            None,
+            None,
+            Some(VARIABLE_ITALIC_FIXTURE.to_vec()),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(set.regular().source, FaceSource::Embedded);
+        assert_eq!(set.face(FaceKind::Bold).source, FaceSource::Embedded);
+        let bi = set.face(FaceKind::BoldItalic);
+        assert_eq!(bi.source, FaceSource::FromOtherFlag(FaceKind::Italic));
+        assert_eq!(bi.variation, vec![(*b"wght", 700.0)]);
+        // A static italic file doesn't provide BoldItalic: embedded it is.
+        let (set, _) =
+            FontSet::resolve_bytes(files(None, None, Some(all(FaceKind::Italic)), None)).unwrap();
+        assert_eq!(set.face(FaceKind::BoldItalic).source, FaceSource::Embedded);
+    }
+
+    #[test]
+    fn bogus_collection_face_count_fails_fast_with_the_flag() {
+        // `ttcf`, version 1.0, numFonts = u32::MAX, and nothing else.
+        let mut bad = b"ttcf".to_vec();
+        bad.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        bad.extend_from_slice(&u32::MAX.to_be_bytes());
+        let started = std::time::Instant::now();
+        let err = FontSet::resolve_bytes(files(Some(bad), None, None, None))
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("--font: parse font data"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     /// A copy of a single-face font with its OS/2 usWeightClass replaced.
