@@ -5,7 +5,7 @@ use crate::daemon::server::{ensure_daemon, send_request};
 use crate::output::Format;
 
 pub async fn run(name: String, format: Format) -> Result<()> {
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     match send_request(&Request::Cursor { name }).await? {
         Response::Cursor { pos } => {

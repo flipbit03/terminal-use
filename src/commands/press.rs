@@ -5,7 +5,7 @@ use crate::daemon::server::{ensure_daemon, send_request};
 use crate::keys;
 
 pub async fn run(name: String, key_names: Vec<String>) -> Result<()> {
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     let keys = keys::resolve_keys(&key_names)?;
 

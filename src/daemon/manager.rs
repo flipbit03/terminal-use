@@ -76,7 +76,15 @@ impl SessionManager {
             Request::Wait { .. } => unreachable!("Wait should be handled in server.rs"),
             Request::Mouse { .. } => unreachable!("Mouse should be handled in server.rs"),
 
-            Request::Shutdown => {
+            Request::Version => Response::Version {
+                version: crate::version_check::current_version().to_string(),
+            },
+
+            Request::ShutdownIfIdle if !self.sessions.is_empty() => Response::Busy {
+                sessions: self.sessions.len(),
+            },
+
+            Request::Shutdown | Request::ShutdownIfIdle => {
                 self.shutting_down = true;
                 // Kill all sessions
                 let names: Vec<String> = self.sessions.keys().cloned().collect();
@@ -1015,6 +1023,48 @@ fn interpolate_path(c1: u16, r1: u16, c2: u16, r2: u16) -> Vec<(u16, u16)> {
 mod tests {
     use super::*;
     use crate::daemon::protocol::{MouseButton, ScrollDir};
+
+    #[tokio::test]
+    async fn version_and_shutdown_if_idle() {
+        let mut mgr = SessionManager::new();
+        match mgr.handle(Request::Version).await {
+            Response::Version { version } => {
+                assert_eq!(version, crate::version_check::current_version())
+            }
+            other => panic!("expected Version, got {other:?}"),
+        }
+        let run = Request::Run {
+            command: "cat".into(),
+            args: vec![],
+            name: Some("busy".into()),
+            size: TermSize::default(),
+            scrollback: 0,
+            env: vec![],
+            cwd: None,
+            term: "xterm-256color".into(),
+            shell: false,
+        };
+        assert!(matches!(
+            mgr.handle(run).await,
+            Response::SessionCreated { .. }
+        ));
+        // A session is running: refused, and the daemon keeps serving.
+        assert!(matches!(
+            mgr.handle(Request::ShutdownIfIdle).await,
+            Response::Busy { sessions: 1 }
+        ));
+        assert!(!mgr.shutting_down);
+        mgr.handle(Request::Kill {
+            name: "busy".into(),
+        })
+        .await;
+        // Idle: granted, and no session can be created on the dying daemon.
+        assert!(matches!(
+            mgr.handle(Request::ShutdownIfIdle).await,
+            Response::Ok
+        ));
+        assert!(mgr.shutting_down);
+    }
 
     #[tokio::test]
     async fn daemon_rejects_sizes_below_the_minimum() {

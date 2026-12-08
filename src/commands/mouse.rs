@@ -149,7 +149,7 @@ pub struct CommonOpts {
 }
 
 pub async fn run(cmd: MouseCmd, format: Format) -> Result<()> {
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     match cmd {
         MouseCmd::State { name } => run_state(name, format).await,

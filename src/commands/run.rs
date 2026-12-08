@@ -17,7 +17,7 @@ pub async fn run(
     shell: bool,
     format: Format,
 ) -> Result<()> {
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     let resp = send_request(&Request::Run {
         command,

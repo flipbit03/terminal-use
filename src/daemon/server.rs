@@ -27,6 +27,11 @@ pub fn pid_path() -> PathBuf {
     sock.with_extension("pid")
 }
 
+/// The lock file a running daemon holds (see `tu daemon start`).
+pub fn lock_path() -> PathBuf {
+    socket_path().with_extension("lock")
+}
+
 /// Check if the daemon is already running.
 pub fn is_daemon_running() -> bool {
     let pid_file = pid_path();
@@ -61,10 +66,115 @@ pub fn start_daemon_background() -> Result<()> {
     anyhow::bail!("daemon did not start in time")
 }
 
-/// Ensure the daemon is running, starting it if needed.
-pub fn ensure_daemon() -> Result<()> {
+/// After a daemon acknowledged a shutdown: poll until its pid is gone (it
+/// unlinks its socket before acknowledging, but the process and pid file
+/// linger a moment longer), so a follow-up request can never reach it.
+/// `false` if it is still alive after 2s.
+pub async fn wait_for_daemon_exit() -> bool {
+    for _ in 0..200 {
+        if !is_daemon_running() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// What a version check against the running daemon found (#24).
+#[derive(Debug, PartialEq, Eq)]
+pub enum DaemonVersion {
+    /// The daemon runs the expected version.
+    Current,
+    /// It ran another version (`None`: one older than the version handshake)
+    /// with no sessions, so it was stopped; the next request starts a fresh
+    /// daemon from the current binary.
+    Stopped { was: Option<String> },
+    /// It runs another version but has sessions, so it was left running.
+    Stale {
+        was: Option<String>,
+        sessions: usize,
+    },
+}
+
+/// "tu 1.5.1", or a description of a daemon too old to report its version.
+pub fn describe_version(version: &Option<String>) -> String {
+    match version {
+        Some(v) => format!("tu {v}"),
+        None => "an older tu".into(),
+    }
+}
+
+/// Compare the running daemon's version with `expected` (the binary that will
+/// serve from now on) and, when they differ and the daemon has no sessions,
+/// stop it. A daemon with sessions is never stopped: they would die with it.
+pub async fn reconcile_daemon_version(expected: &str) -> Result<DaemonVersion> {
+    let was = match send_request(&Request::Version).await? {
+        Response::Version { version } if version == expected => return Ok(DaemonVersion::Current),
+        Response::Version { version } => Some(version),
+        // A daemon from before the handshake rejects the request type.
+        Response::Error { message } if message.starts_with("Invalid request") => None,
+        other => anyhow::bail!("unexpected daemon response to Version: {other:?}"),
+    };
+    let stopped = if was.is_some() {
+        // Atomic on the daemon side: no session can be created in between.
+        match send_request(&Request::ShutdownIfIdle).await? {
+            Response::Ok => true,
+            Response::Busy { sessions } => return Ok(DaemonVersion::Stale { was, sessions }),
+            other => anyhow::bail!("unexpected daemon response to ShutdownIfIdle: {other:?}"),
+        }
+    } else {
+        // An old daemon has no ShutdownIfIdle: list, then shut down if idle.
+        // A session created in the instant between the two would be lost,
+        // a race only these pre-handshake daemons have.
+        match send_request(&Request::List).await? {
+            Response::SessionList { sessions } if !sessions.is_empty() => {
+                return Ok(DaemonVersion::Stale {
+                    was,
+                    sessions: sessions.len(),
+                })
+            }
+            Response::SessionList { .. } => {
+                matches!(send_request(&Request::Shutdown).await?, Response::Ok)
+            }
+            other => anyhow::bail!("unexpected daemon response to List: {other:?}"),
+        }
+    };
+    if !stopped || !wait_for_daemon_exit().await {
+        anyhow::bail!("the {} daemon did not shut down", describe_version(&was));
+    }
+    Ok(DaemonVersion::Stopped { was })
+}
+
+/// Ensure a daemon running this binary's version is up, starting it if needed.
+///
+/// A daemon left over from another version (e.g. before `tu self update`) is
+/// restarted when it has no sessions; with sessions it keeps serving and a
+/// warning goes to stderr, since restarting would kill them.
+pub async fn ensure_daemon() -> Result<()> {
     if is_daemon_running() && socket_path().exists() {
-        return Ok(());
+        let current = crate::version_check::current_version();
+        match reconcile_daemon_version(current).await {
+            Ok(DaemonVersion::Stopped { was }) => {
+                eprintln!(
+                    "tu: restarted the idle daemon ({} -> tu {current})",
+                    describe_version(&was)
+                );
+            }
+            Ok(DaemonVersion::Stale { was, sessions }) => {
+                eprintln!(
+                    "tu: warning: the daemon is still running {} (this is tu {current}) and \
+                     has {sessions} session(s); `tu daemon stop` restarts it but kills them",
+                    describe_version(&was)
+                );
+                return Ok(());
+            }
+            Ok(DaemonVersion::Current) => return Ok(()),
+            // The daemon went away meanwhile (e.g. a concurrent client
+            // restarted it): start one below.
+            Err(_) if !socket_path().exists() => {}
+            // Otherwise let the actual request deal with the daemon as it is.
+            Err(_) => return Ok(()),
+        }
     }
     let sock = socket_path();
     if sock.exists() {
@@ -198,7 +308,7 @@ async fn handle_connection(
         }
     };
 
-    let is_shutdown = matches!(request, Request::Shutdown);
+    let shutdown_requested = matches!(request, Request::Shutdown | Request::ShutdownIfIdle);
 
     // Wait and Mouse run outside the manager lock so they don't block other
     // requests. Wait polls for up to a few seconds; Mouse paces interpolated
@@ -221,6 +331,9 @@ async fn handle_connection(
             mgr.handle(other).await
         }
     };
+
+    // ShutdownIfIdle shuts down only when it was granted (Ok, not Busy).
+    let is_shutdown = shutdown_requested && matches!(response, Response::Ok);
 
     // Unlink the socket before acknowledging a shutdown so no new client can
     // connect to (and create sessions on) a dying daemon. The reply still

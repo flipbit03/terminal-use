@@ -70,3 +70,60 @@ fn sessions_created_right_after_daemon_stop_survive() {
         tu(&dir, &["kill", "--name", &name]);
     }
 }
+
+/// Daemons (`tu daemon start` processes) serving `runtime_dir`.
+#[cfg(target_os = "linux")]
+fn daemons_for(runtime_dir: &Path) -> usize {
+    let want = format!("XDG_RUNTIME_DIR={}", runtime_dir.display());
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let p = e.path();
+            let cmd = std::fs::read(p.join("cmdline")).unwrap_or_default();
+            let env = std::fs::read(p.join("environ")).unwrap_or_default();
+            cmd.split(|b| *b == 0).any(|a| a == b"daemon")
+                && cmd.split(|b| *b == 0).any(|a| a == b"start")
+                && env.split(|b| *b == 0).any(|v| v == want.as_bytes())
+        })
+        .count()
+}
+
+/// Clients that find no daemon at once each spawn one; only one may survive
+/// (the rest used to bind the socket in turn and linger, orphaned, until the
+/// idle timeout).
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_cold_starts_leave_one_daemon() {
+    let dir = PathBuf::from(format!("/tmp/tu-cold-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = DaemonGuard(dir.clone());
+
+    for _ in 0..3 {
+        let clients: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || tu(&dir, &["list"]))
+            })
+            .collect();
+        for c in clients {
+            let out = c.join().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        // Losing starters exit once the winner's socket is up.
+        let mut n = daemons_for(&dir);
+        for _ in 0..100 {
+            if n == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            n = daemons_for(&dir);
+        }
+        assert_eq!(n, 1, "daemons running for one socket path");
+        assert!(tu(&dir, &["daemon", "stop"]).status.success());
+    }
+}

@@ -9,7 +9,7 @@ pub async fn run(
     text_pattern: Option<String>,
     timeout_ms: u64,
 ) -> Result<()> {
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     match send_request(&Request::Wait {
         name,

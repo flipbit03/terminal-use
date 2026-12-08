@@ -18,7 +18,7 @@ RUSTDOCFLAGS="-Dwarnings" cargo doc --all-features --no-deps  # doc lint (CI enf
 CLI client → Unix socket (JSON-over-newline) → background daemon → per-session PTY + alacritty_terminal emulator.
 
 - `src/main.rs` — clap CLI, command dispatch
-- `src/daemon/server.rs` — Unix socket listener, daemon lifecycle. `Wait` and `Mouse` requests run outside the manager lock so they don't block `monitor` polls.
+- `src/daemon/server.rs` — Unix socket listener, daemon lifecycle. `Wait` and `Mouse` requests run outside the manager lock so they don't block `monitor` polls. `ensure_daemon` checks the daemon's version first (`Version` request): a daemon from another tu version is restarted when idle (`ShutdownIfIdle`), else warned about on stderr (#24).
 - `src/daemon/session.rs` — PTY + emulator per session, plus a per-session `MouseTracker` (synthetic cursor, held buttons, last event)
 - `src/daemon/manager.rs` — session map, request handling, `handle_mouse_glided` (interpolated mouse motion)
 - `src/daemon/protocol.rs` — JSON request/response types, mouse action/target/state types

@@ -5,7 +5,7 @@ use crate::daemon::server::{ensure_daemon, send_request};
 use crate::output::Format;
 
 pub async fn run(format: Format) -> Result<()> {
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     match send_request(&Request::List).await? {
         Response::SessionList { sessions } => {

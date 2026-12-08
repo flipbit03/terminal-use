@@ -14,7 +14,7 @@ use crate::render::screen::ScreenSnapshot;
 use crate::render::text;
 
 pub async fn run_text(name: String, format: Format) -> Result<()> {
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     match send_request(&Request::Screenshot { name }).await? {
         Response::Screenshot {
@@ -74,7 +74,7 @@ pub async fn run_png(
     // Resolve fonts first: a bad --font* path fails before touching the daemon.
     let fonts = resolve_fonts(&font_paths, &mut std::io::stderr())?;
 
-    ensure_daemon()?;
+    ensure_daemon().await?;
 
     let response = send_request(&Request::ScreenshotAnsi { name: name.clone() }).await?;
     let (ansi_bytes, rows, cols, mouse_cursor, mouse_held) = match response {

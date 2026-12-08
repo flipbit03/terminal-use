@@ -112,6 +112,13 @@ pub enum Request {
         timeout_ms: u64,
     },
     Shutdown,
+    /// The daemon's tu version (#24). Daemons older than this request answer
+    /// it with an `Invalid request` error.
+    Version,
+    /// Shut down only if no session is running: [`Response::Ok`] (shutting
+    /// down) or [`Response::Busy`]. Decided under the manager lock, so no
+    /// session can slip in between the check and the shutdown.
+    ShutdownIfIdle,
 }
 
 /// Mouse button to send.
@@ -298,6 +305,13 @@ pub enum Response {
         cursor: Option<CursorPos>,
         buttons_held: Vec<MouseButton>,
         last_event: Option<MouseLastEvent>,
+    },
+    Version {
+        version: String,
+    },
+    /// [`Request::ShutdownIfIdle`] refused: this many sessions are running.
+    Busy {
+        sessions: usize,
     },
     Error {
         message: String,
