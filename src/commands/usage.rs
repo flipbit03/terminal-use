@@ -20,10 +20,10 @@ COMMANDS:
   status                          Session info: pid, alive/exited, exit code, size
 
   screenshot                      Capture the terminal screen as text
-    --png                           Render as a PNG image instead of text
+    --png                           PNG, with colors + bold/italic/dim/underline/strike
     --output <file>                 Output file path (default: auto temp file)
     --stdout                        Write PNG bytes to stdout (with --png)
-    --font <path>                   Optional TTF font file (bundled: JetBrains Mono)
+    --font <path>                   Font file (bundled: JetBrains Mono; more: --help)
     --font-size <px>                Font size in pixels (default: 14, with --png)
     --no-cursor                     Suppress the magenta △ overlay (with --png)
   cursor                          Print cursor position as row,col

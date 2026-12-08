@@ -13,13 +13,14 @@
 //!   `parser.screen()` / `screen_mut()`.
 //! - `Screen::cell(row, col)`, `cursor_position()`, `size()`, `set_size(...)`,
 //!   `contents()` / `contents_formatted()`, plus mouse-mode introspection.
-//! - `Cell::contents/fgcolor/bgcolor/bold/italic/underline/inverse/is_wide_continuation`.
+//! - `Cell::contents/fgcolor/bgcolor/underline_color/attrs/style/is_wide_continuation`,
+//!   with every SGR attribute alacritty tracks carried in [`CellStyle`].
 //! - `Color::{Default, Idx, Rgb}`.
 //!
 //! That kept the rest of the codebase mostly untouched. Where alacritty's
 //! data model differs (it has no "default" color sentinel — Named/Indexed/Spec
 //! collapse onto each other), we map back to a 3-variant `Color` to preserve
-//! the SGR-emission code in `daemon::session::screenshot_cells`.
+//! the SGR emission in [`CellStyle::sgr`].
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -76,16 +77,164 @@ pub enum MouseProtocolEncoding {
     Sgr,
 }
 
+/// Underline style, as set by SGR `4` / `4:N` and cleared by `24`. (SGR 21 is
+/// "bold off" in alacritty's vte, not double underline.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+impl UnderlineStyle {
+    fn from_flags(flags: AlacFlags) -> Self {
+        if flags.contains(AlacFlags::DOUBLE_UNDERLINE) {
+            Self::Double
+        } else if flags.contains(AlacFlags::UNDERCURL) {
+            Self::Curly
+        } else if flags.contains(AlacFlags::DOTTED_UNDERLINE) {
+            Self::Dotted
+        } else if flags.contains(AlacFlags::DASHED_UNDERLINE) {
+            Self::Dashed
+        } else if flags.contains(AlacFlags::UNDERLINE) {
+            Self::Single
+        } else {
+            Self::None
+        }
+    }
+
+    /// SGR parameter that selects this style (`None` when not underlined).
+    /// Single is plain `4` (not `4:1`) for the widest host compatibility.
+    fn sgr_param(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Single => Some("4"),
+            Self::Double => Some("4:2"),
+            Self::Curly => Some("4:3"),
+            Self::Dotted => Some("4:4"),
+            Self::Dashed => Some("4:5"),
+        }
+    }
+}
+
+/// SGR text attributes of a cell (everything except colors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CellAttrs {
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: UnderlineStyle,
+    pub inverse: bool,
+    pub hidden: bool,
+    pub strikeout: bool,
+}
+
+/// Everything that determines a cell's SGR state: attributes plus colors.
+/// Two cells with equal `CellStyle`s need no SGR between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellStyle {
+    pub fg: Color,
+    pub bg: Color,
+    /// SGR 58 underline color; `None` means "use the foreground".
+    pub underline_color: Option<Color>,
+    pub attrs: CellAttrs,
+}
+
+impl Default for CellStyle {
+    fn default() -> Self {
+        Self {
+            fg: Color::Default,
+            bg: Color::Default,
+            underline_color: None,
+            attrs: CellAttrs::default(),
+        }
+    }
+}
+
+impl CellStyle {
+    /// The complete SGR sequence (`ESC[0;…m`) that puts a terminal into this
+    /// style from any prior state. This is the single SGR serializer shared by
+    /// the PNG hand-off ([`Screen::contents_formatted`]) and `tu monitor`
+    /// (`Session::screenshot_cells`), so the two can't drift apart.
+    pub fn sgr(&self) -> String {
+        let a = &self.attrs;
+        let mut s = String::from("\x1b[0");
+        if a.bold {
+            s.push_str(";1");
+        }
+        if a.dim {
+            s.push_str(";2");
+        }
+        if a.italic {
+            s.push_str(";3");
+        }
+        if let Some(p) = a.underline.sgr_param() {
+            s.push(';');
+            s.push_str(p);
+        }
+        if a.inverse {
+            s.push_str(";7");
+        }
+        if a.hidden {
+            s.push_str(";8");
+        }
+        if a.strikeout {
+            s.push_str(";9");
+        }
+        push_color_sgr(&mut s, self.fg, ColorSlot::Fg);
+        push_color_sgr(&mut s, self.bg, ColorSlot::Bg);
+        if let Some(ul) = self.underline_color {
+            push_color_sgr(&mut s, ul, ColorSlot::Underline);
+        }
+        s.push('m');
+        s
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ColorSlot {
+    Fg,
+    Bg,
+    Underline,
+}
+
+/// Append `;<params>` selecting `color` for `slot`. `Color::Default` emits
+/// nothing: the preceding `0` already reset fg/bg to their defaults.
+fn push_color_sgr(s: &mut String, color: Color, slot: ColorSlot) {
+    use std::fmt::Write;
+    let (base, bright, ext) = match slot {
+        ColorSlot::Fg => (30, 90, 38),
+        ColorSlot::Bg => (40, 100, 48),
+        // Underline color has no short 8/16-color form.
+        ColorSlot::Underline => (0, 0, 58),
+    };
+    let short = !matches!(slot, ColorSlot::Underline);
+    match color {
+        Color::Default => {}
+        Color::Idx(i) if short && i < 8 => {
+            let _ = write!(s, ";{}", base + i as u16);
+        }
+        Color::Idx(i) if short && i < 16 => {
+            let _ = write!(s, ";{}", bright + (i as u16 - 8));
+        }
+        Color::Idx(i) => {
+            let _ = write!(s, ";{ext};5;{i}");
+        }
+        Color::Rgb(r, g, b) => {
+            let _ = write!(s, ";{ext};2;{r};{g};{b}");
+        }
+    }
+}
+
 /// One snapshot cell, owned and `Send`-safe, mirroring vt100's `Cell` API.
 #[derive(Debug, Clone)]
 pub struct Cell {
     contents: String,
-    fg: Color,
-    bg: Color,
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    inverse: bool,
+    style: CellStyle,
     is_wide_continuation: bool,
 }
 
@@ -94,22 +243,19 @@ impl Cell {
         &self.contents
     }
     pub fn fgcolor(&self) -> Color {
-        self.fg
+        self.style.fg
     }
     pub fn bgcolor(&self) -> Color {
-        self.bg
+        self.style.bg
     }
-    pub fn bold(&self) -> bool {
-        self.bold
+    pub fn underline_color(&self) -> Option<Color> {
+        self.style.underline_color
     }
-    pub fn italic(&self) -> bool {
-        self.italic
+    pub fn attrs(&self) -> CellAttrs {
+        self.style.attrs
     }
-    pub fn underline(&self) -> bool {
-        self.underline
-    }
-    pub fn inverse(&self) -> bool {
-        self.inverse
+    pub fn style(&self) -> CellStyle {
+        self.style
     }
     pub fn is_wide_continuation(&self) -> bool {
         self.is_wide_continuation
@@ -118,16 +264,15 @@ impl Cell {
 
 fn cell_from_alac(c: &AlacCell) -> Cell {
     let flags = c.flags;
-    let inverse = flags.contains(AlacFlags::INVERSE);
-    let bold = flags.contains(AlacFlags::BOLD);
-    let italic = flags.contains(AlacFlags::ITALIC);
-    let underline = flags.intersects(
-        AlacFlags::UNDERLINE
-            | AlacFlags::DOUBLE_UNDERLINE
-            | AlacFlags::DOTTED_UNDERLINE
-            | AlacFlags::DASHED_UNDERLINE
-            | AlacFlags::UNDERCURL,
-    );
+    let attrs = CellAttrs {
+        bold: flags.contains(AlacFlags::BOLD),
+        dim: flags.contains(AlacFlags::DIM),
+        italic: flags.contains(AlacFlags::ITALIC),
+        underline: UnderlineStyle::from_flags(flags),
+        inverse: flags.contains(AlacFlags::INVERSE),
+        hidden: flags.contains(AlacFlags::HIDDEN),
+        strikeout: flags.contains(AlacFlags::STRIKEOUT),
+    };
     let is_wide_continuation = flags.contains(AlacFlags::WIDE_CHAR_SPACER);
 
     // A cell whose `c` is `' '` and which has no zero-width characters reads
@@ -148,12 +293,12 @@ fn cell_from_alac(c: &AlacCell) -> Cell {
 
     Cell {
         contents,
-        fg: Color::from_alac(c.fg),
-        bg: Color::from_alac(c.bg),
-        bold,
-        italic,
-        underline,
-        inverse,
+        style: CellStyle {
+            fg: Color::from_alac(c.fg),
+            bg: Color::from_alac(c.bg),
+            underline_color: c.underline_color().map(Color::from_alac),
+            attrs,
+        },
         is_wide_continuation,
     }
 }
@@ -344,12 +489,7 @@ impl<'a> Screen<'a> {
         let mut out = Vec::with_capacity(self.parser.rows as usize * self.parser.cols as usize);
         // Reset and place cursor at home.
         out.extend_from_slice(b"\x1b[2J\x1b[H");
-        let mut prev_fg = Color::Default;
-        let mut prev_bg = Color::Default;
-        let mut prev_bold = false;
-        let mut prev_italic = false;
-        let mut prev_underline = false;
-        let mut prev_inverse = false;
+        let mut prev = CellStyle::default();
         for row in 0..self.parser.rows {
             for col in 0..self.parser.cols {
                 let Some(cell) = self.cell(row, col) else {
@@ -358,41 +498,9 @@ impl<'a> Screen<'a> {
                 if cell.is_wide_continuation {
                     continue;
                 }
-                let fg = cell.fg;
-                let bg = cell.bg;
-                let bold = cell.bold;
-                let italic = cell.italic;
-                let underline = cell.underline;
-                let inverse = cell.inverse;
-                let attrs_changed = fg != prev_fg
-                    || bg != prev_bg
-                    || bold != prev_bold
-                    || italic != prev_italic
-                    || underline != prev_underline
-                    || inverse != prev_inverse;
-                if attrs_changed {
-                    out.extend_from_slice(b"\x1b[0");
-                    if bold {
-                        out.extend_from_slice(b";1");
-                    }
-                    if italic {
-                        out.extend_from_slice(b";3");
-                    }
-                    if underline {
-                        out.extend_from_slice(b";4");
-                    }
-                    if inverse {
-                        out.extend_from_slice(b";7");
-                    }
-                    push_fg_sgr(&mut out, fg);
-                    push_bg_sgr(&mut out, bg);
-                    out.push(b'm');
-                    prev_fg = fg;
-                    prev_bg = bg;
-                    prev_bold = bold;
-                    prev_italic = italic;
-                    prev_underline = underline;
-                    prev_inverse = inverse;
+                if cell.style != prev {
+                    out.extend_from_slice(cell.style.sgr().as_bytes());
+                    prev = cell.style;
                 }
                 let s = cell.contents();
                 if s.is_empty() {
@@ -450,42 +558,6 @@ impl<'a> ScreenMut<'a> {
         self.parser.term.resize(size);
         self.parser.rows = rows;
         self.parser.cols = cols;
-    }
-}
-
-fn push_fg_sgr(out: &mut Vec<u8>, color: Color) {
-    match color {
-        Color::Default => {}
-        Color::Idx(i) => {
-            if i < 8 {
-                out.extend_from_slice(format!(";{}", 30 + i).as_bytes());
-            } else if i < 16 {
-                out.extend_from_slice(format!(";{}", 90 + i - 8).as_bytes());
-            } else {
-                out.extend_from_slice(format!(";38;5;{i}").as_bytes());
-            }
-        }
-        Color::Rgb(r, g, b) => {
-            out.extend_from_slice(format!(";38;2;{r};{g};{b}").as_bytes());
-        }
-    }
-}
-
-fn push_bg_sgr(out: &mut Vec<u8>, color: Color) {
-    match color {
-        Color::Default => {}
-        Color::Idx(i) => {
-            if i < 8 {
-                out.extend_from_slice(format!(";{}", 40 + i).as_bytes());
-            } else if i < 16 {
-                out.extend_from_slice(format!(";{}", 100 + i - 8).as_bytes());
-            } else {
-                out.extend_from_slice(format!(";48;5;{i}").as_bytes());
-            }
-        }
-        Color::Rgb(r, g, b) => {
-            out.extend_from_slice(format!(";48;2;{r};{g};{b}").as_bytes());
-        }
     }
 }
 
@@ -621,5 +693,174 @@ mod tests {
             !pending.is_empty(),
             "expected DA reply queued; got nothing — alacritty proxy not capturing PtyWrite"
         );
+    }
+}
+
+/// The #30 attribute matrix, shared by serializer tests across modules.
+#[cfg(test)]
+pub(crate) fn attr_tests_matrix() -> &'static [u8] {
+    attr_tests::MATRIX
+}
+
+#[cfg(test)]
+mod attr_tests {
+    use super::*;
+
+    /// The #30 attribute matrix (minus the trailing `sleep`).
+    pub(crate) const MATRIX: &[u8] = b"NORMAL  \x1b[2mDIM\x1b[0m  \x1b[1mBOLD\x1b[0m  \x1b[3mITALIC\x1b[0m  \x1b[4mUNDER\x1b[0m  \x1b[9mSTRIKE\x1b[0m  \x1b[8mHIDDEN\x1b[0m  \x1b[7mINVERSE\x1b[0m\r\n\
+\x1b[38;5;75mBLUE\x1b[0m  \x1b[2;38;5;75mDIMBLUE\x1b[0m  \x1b[38;2;200;120;50mRGB\x1b[0m  \x1b[2;38;2;200;120;50mDIMRGB\x1b[0m\r\n\
+\x1b[38;5;250;48;5;235m STATUS \x1b[2mdimtag\x1b[22m name \x1b[0m\r\n\
+\x1b[1;2mBOLD+DIM\x1b[0m  \x1b[2;7mDIM+INV\x1b[0m  \x1b[31mRED\x1b[0m \x1b[1;31mBOLDRED\x1b[0m \x1b[91mBRIGHTRED\x1b[0m\r\n\
+\x1b[4:3mCURLY\x1b[0m  \x1b[4;58;5;196mULCOLOR\x1b[0m  \x1b[21mDBLUNDER\x1b[0m  \x1b[4:4mDOTTED\x1b[0m  \x1b[4:5mDASHED\x1b[0m\r\n\
+\x1b[1;2;3;4:3;7;9;38;2;1;2;3;48;5;17;58;2;9;8;7mCOMBO\x1b[0m \x1b[4:2;58;5;3mDBL\x1b[0m \x1b[8;4;9mHID\x1b[0m \x1b[93;104mBRIGHT\x1b[0m";
+
+    fn parse(bytes: &[u8]) -> Parser {
+        let mut p = Parser::new(8, 80, 0);
+        p.process(bytes);
+        p
+    }
+
+    fn attrs_at(p: &Parser, row: u16, col: u16) -> CellAttrs {
+        p.screen().cell(row, col).unwrap().attrs()
+    }
+
+    fn style_grid(p: &Parser) -> Vec<(String, CellStyle)> {
+        let s = p.screen();
+        let (rows, cols) = s.size();
+        let mut out = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let cell = s.cell(r, c).unwrap();
+                out.push((cell.contents().to_string(), cell.style()));
+            }
+        }
+        out
+    }
+
+    fn sgr_cell(seq: &str) -> Cell {
+        let p = parse(format!("{seq}X").as_bytes());
+        p.screen().cell(0, 0).unwrap()
+    }
+
+    #[test]
+    fn each_sgr_sets_exactly_its_attribute() {
+        let only = |a: CellAttrs| a;
+        let d = CellAttrs::default();
+        assert_eq!(
+            sgr_cell("\x1b[2m").attrs(),
+            only(CellAttrs { dim: true, ..d })
+        );
+        assert_eq!(sgr_cell("\x1b[1m").attrs(), CellAttrs { bold: true, ..d });
+        assert_eq!(sgr_cell("\x1b[3m").attrs(), CellAttrs { italic: true, ..d });
+        assert_eq!(
+            sgr_cell("\x1b[7m").attrs(),
+            CellAttrs { inverse: true, ..d }
+        );
+        assert_eq!(sgr_cell("\x1b[8m").attrs(), CellAttrs { hidden: true, ..d });
+        assert_eq!(
+            sgr_cell("\x1b[9m").attrs(),
+            CellAttrs {
+                strikeout: true,
+                ..d
+            }
+        );
+        for (seq, style) in [
+            ("\x1b[4m", UnderlineStyle::Single),
+            ("\x1b[4:1m", UnderlineStyle::Single),
+            ("\x1b[4:2m", UnderlineStyle::Double),
+            ("\x1b[4:3m", UnderlineStyle::Curly),
+            ("\x1b[4:4m", UnderlineStyle::Dotted),
+            ("\x1b[4:5m", UnderlineStyle::Dashed),
+        ] {
+            let cell = sgr_cell(seq);
+            assert_eq!(
+                cell.attrs(),
+                CellAttrs {
+                    underline: style,
+                    ..d
+                },
+                "{seq:?}"
+            );
+            assert_eq!(cell.underline_color(), None);
+        }
+        assert_eq!(
+            sgr_cell("\x1b[4;58;5;196m").underline_color(),
+            Some(Color::Idx(196))
+        );
+        assert_eq!(
+            sgr_cell("\x1b[4;58;2;10;20;30m").underline_color(),
+            Some(Color::Rgb(10, 20, 30))
+        );
+        assert_eq!(sgr_cell("\x1b[0m").attrs(), d);
+        // alacritty's vte reads SGR 21 as "bold off" (Linux-console semantics),
+        // not ECMA-48 double underline; double underline is `4:2`.
+        assert_eq!(sgr_cell("\x1b[1;21m").attrs(), d);
+    }
+
+    #[test]
+    fn cancel_sgrs_clear_their_attributes() {
+        let d = CellAttrs::default();
+        // 22 clears both bold and dim.
+        assert_eq!(sgr_cell("\x1b[1;2;22m").attrs(), d);
+        assert_eq!(sgr_cell("\x1b[4:3;24m").attrs(), d);
+        assert_eq!(sgr_cell("\x1b[9;29m").attrs(), d);
+        assert_eq!(sgr_cell("\x1b[8;28m").attrs(), d);
+        // 59 resets the underline color.
+        assert_eq!(sgr_cell("\x1b[4;58;5;1;59m").underline_color(), None);
+    }
+
+    #[test]
+    fn matrix_cells_carry_expected_attributes() {
+        let p = parse(MATRIX);
+        assert!(attrs_at(&p, 0, 8).dim); // DIM
+        assert!(!attrs_at(&p, 0, 0).dim); // NORMAL
+        let dimblue = p.screen().cell(1, 6).unwrap();
+        assert!(dimblue.attrs().dim);
+        assert_eq!(dimblue.fgcolor(), Color::Idx(75));
+        // " STATUS dimtag name ": dimtag dim, name not, both on colour235.
+        let tag = p.screen().cell(2, 8).unwrap();
+        assert!(tag.attrs().dim);
+        assert_eq!(tag.fgcolor(), Color::Idx(250));
+        assert_eq!(tag.bgcolor(), Color::Idx(235));
+        assert!(!attrs_at(&p, 2, 15).dim);
+        let combo = p.screen().cell(5, 0).unwrap();
+        assert_eq!(
+            combo.attrs(),
+            CellAttrs {
+                bold: true,
+                dim: true,
+                italic: true,
+                underline: UnderlineStyle::Curly,
+                inverse: true,
+                hidden: false,
+                strikeout: true,
+            }
+        );
+        assert_eq!(combo.underline_color(), Some(Color::Rgb(9, 8, 7)));
+        assert_eq!(combo.fgcolor(), Color::Rgb(1, 2, 3));
+        assert_eq!(combo.bgcolor(), Color::Idx(17));
+    }
+
+    #[test]
+    fn sgr_serializer_emits_every_attribute() {
+        let style = parse(b"\x1b[1;2;3;4:3;7;8;9;38;5;75;48;2;1;2;3;58;5;196mX")
+            .screen()
+            .cell(0, 0)
+            .unwrap()
+            .style();
+        assert_eq!(
+            style.sgr(),
+            "\x1b[0;1;2;3;4:3;7;8;9;38;5;75;48;2;1;2;3;58;5;196m"
+        );
+        assert_eq!(CellStyle::default().sgr(), "\x1b[0m");
+    }
+
+    #[test]
+    fn contents_formatted_round_trips_every_style() {
+        let original = parse(MATRIX);
+        let bytes = original.screen().contents_formatted();
+        let mut reparsed = Parser::new(8, 80, 0);
+        reparsed.process(&bytes);
+        assert_eq!(style_grid(&original), style_grid(&reparsed));
     }
 }

@@ -196,75 +196,7 @@ impl Session {
     /// embedding inside a frame (no cursor positioning escapes).
     pub async fn screenshot_cells(&self) -> Vec<String> {
         let parser = self.parser.lock().await;
-        let screen = parser.screen();
-        let mut rows = Vec::with_capacity(self.size.rows as usize);
-
-        for row in 0..self.size.rows {
-            let mut line = String::new();
-            let mut prev_fg = crate::emu::Color::Default;
-            let mut prev_bg = crate::emu::Color::Default;
-            let mut prev_bold = false;
-            let mut prev_inverse = false;
-            let mut prev_underline = false;
-
-            for col in 0..self.size.cols {
-                let cell = screen.cell(row, col).unwrap();
-
-                // Skip wide continuation cells
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-
-                let fg = cell.fgcolor();
-                let bg = cell.bgcolor();
-                let bold = cell.bold();
-                let inverse = cell.inverse();
-                let underline = cell.underline();
-
-                // Emit SGR changes
-                let attrs_changed = fg != prev_fg
-                    || bg != prev_bg
-                    || bold != prev_bold
-                    || inverse != prev_inverse
-                    || underline != prev_underline;
-
-                if attrs_changed {
-                    // Reset and re-apply all active attributes
-                    line.push_str("\x1b[0");
-                    if bold {
-                        line.push_str(";1");
-                    }
-                    if underline {
-                        line.push_str(";4");
-                    }
-                    if inverse {
-                        line.push_str(";7");
-                    }
-                    push_fg_sgr(&mut line, fg);
-                    push_bg_sgr(&mut line, bg);
-                    line.push('m');
-
-                    prev_fg = fg;
-                    prev_bg = bg;
-                    prev_bold = bold;
-                    prev_inverse = inverse;
-                    prev_underline = underline;
-                }
-
-                let ch = cell.contents();
-                if ch.is_empty() {
-                    line.push(' ');
-                } else {
-                    push_sanitized(&mut line, ch);
-                }
-            }
-
-            // Reset at end of row
-            line.push_str("\x1b[0m");
-            rows.push(line);
-        }
-
-        rows
+        formatted_rows(&parser.screen(), self.size.rows, self.size.cols)
     }
 
     /// Get the current cursor position.
@@ -367,38 +299,72 @@ fn push_sanitized(out: &mut String, content: &str) {
     }
 }
 
-fn push_fg_sgr(s: &mut String, color: crate::emu::Color) {
-    match color {
-        crate::emu::Color::Default => {}
-        crate::emu::Color::Idx(i) => {
-            if i < 8 {
-                s.push_str(&format!(";{}", 30 + i));
-            } else if i < 16 {
-                s.push_str(&format!(";{}", 90 + i - 8));
+/// Render each screen row as an SGR-formatted string for `tu monitor`.
+/// Styles go through [`crate::emu::CellStyle::sgr`], the same serializer as
+/// the PNG hand-off, so monitor carries every attribute the emulator tracks.
+/// Each row starts from the default style and ends with a reset.
+pub(crate) fn formatted_rows(screen: &crate::emu::Screen<'_>, rows: u16, cols: u16) -> Vec<String> {
+    let mut out = Vec::with_capacity(rows as usize);
+    for row in 0..rows {
+        let mut line = String::new();
+        let mut prev = crate::emu::CellStyle::default();
+
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            // Skip wide continuation cells
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let style = cell.style();
+            if style != prev {
+                line.push_str(&style.sgr());
+                prev = style;
+            }
+            let ch = cell.contents();
+            if ch.is_empty() {
+                line.push(' ');
             } else {
-                s.push_str(&format!(";38;5;{}", i));
+                push_sanitized(&mut line, ch);
             }
         }
-        crate::emu::Color::Rgb(r, g, b) => {
-            s.push_str(&format!(";38;2;{};{};{}", r, g, b));
-        }
+
+        // Reset at end of row
+        line.push_str("\x1b[0m");
+        out.push(line);
     }
+    out
 }
 
-fn push_bg_sgr(s: &mut String, color: crate::emu::Color) {
-    match color {
-        crate::emu::Color::Default => {}
-        crate::emu::Color::Idx(i) => {
-            if i < 8 {
-                s.push_str(&format!(";{}", 40 + i));
-            } else if i < 16 {
-                s.push_str(&format!(";{}", 100 + i - 8));
-            } else {
-                s.push_str(&format!(";48;5;{}", i));
+#[cfg(test)]
+mod tests {
+    use super::formatted_rows;
+    use crate::emu::Parser;
+
+    #[test]
+    fn monitor_rows_round_trip_every_style() {
+        let original_bytes = crate::emu::attr_tests_matrix();
+        let mut original = Parser::new(8, 80, 0);
+        original.process(original_bytes);
+        let rows = formatted_rows(&original.screen(), 8, 80);
+        let joined = rows.join("\r\n");
+        // Every new attribute is now carried to the host terminal.
+        assert!(joined.contains("\x1b[0;2m"), "dim");
+        assert!(joined.contains("\x1b[0;3m"), "italic");
+        assert!(joined.contains("\x1b[0;9m"), "strike");
+        assert!(joined.contains(";4:3"), "curly underline");
+        assert!(joined.contains(";58;5;196"), "underline color");
+
+        let mut reparsed = Parser::new(8, 80, 0);
+        reparsed.process(joined.as_bytes());
+        for r in 0..8 {
+            for c in 0..80 {
+                let a = original.screen().cell(r, c).unwrap();
+                let b = reparsed.screen().cell(r, c).unwrap();
+                assert_eq!(a.contents(), b.contents(), "({r},{c})");
+                assert_eq!(a.style(), b.style(), "({r},{c})");
             }
-        }
-        crate::emu::Color::Rgb(r, g, b) => {
-            s.push_str(&format!(";48;2;{};{};{}", r, g, b));
         }
     }
 }

@@ -109,9 +109,35 @@ enum Command {
         #[arg(long)]
         stdout: bool,
 
-        /// Path to a TTF font file for rendering (used with --png).
+        /// Regular font file (TTF/OTF, variable font, or .ttc collection) for
+        /// rendering (used with --png). Replaces the embedded JetBrains Mono
+        /// set. Bold/italic come from --font-bold/--font-italic/
+        /// --font-bold-italic, else from this file when it provides them (a
+        /// variable font's weight/italic/slant axes, or a matching face in a
+        /// collection), else they are synthesized from it (bold = glyph drawn
+        /// twice 1px apart; italic stays upright). Embedded faces are never
+        /// mixed with a user --font.
         #[arg(long)]
         font: Option<String>,
+
+        /// Bold font file (used with --png). Wins over every other bold source.
+        /// Without it: bold from --font when it provides one, else embedded
+        /// JetBrains Mono Bold (no --font), else synthetic bold of --font.
+        #[arg(long)]
+        font_bold: Option<String>,
+
+        /// Italic font file (used with --png). Wins over every other italic
+        /// source. Without it: italic from --font when it provides one, else
+        /// embedded JetBrains Mono Italic (no --font), else --font drawn upright.
+        #[arg(long)]
+        font_italic: Option<String>,
+
+        /// Bold-italic font file (used with --png). Wins over every other
+        /// bold-italic source. Without it: from --font when it provides one,
+        /// else embedded JetBrains Mono BoldItalic (no --font), else synthetic
+        /// bold of the italic face (if given), else the resolved bold face.
+        #[arg(long)]
+        font_bold_italic: Option<String>,
 
         /// Font size in pixels (used with --png).
         #[arg(long, default_value = "14", value_parser = parse_font_size)]
@@ -325,11 +351,20 @@ async fn main() {
             output,
             stdout,
             font,
+            font_bold,
+            font_italic,
+            font_bold_italic,
             font_size,
             no_cursor,
         } => {
             if png {
-                commands::screenshot::run_png(name, output, stdout, font, font_size, !no_cursor)
+                let fonts = render::fonts::FontPaths {
+                    regular: font,
+                    bold: font_bold,
+                    italic: font_italic,
+                    bold_italic: font_bold_italic,
+                };
+                commands::screenshot::run_png(name, output, stdout, fonts, font_size, !no_cursor)
                     .await
             } else {
                 commands::screenshot::run_text(name, format).await

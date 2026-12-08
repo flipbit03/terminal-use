@@ -8,6 +8,7 @@ use crate::daemon::protocol::{Request, Response};
 use crate::daemon::server::{ensure_daemon, send_request};
 use crate::output::Format;
 use crate::paths::auto_png_path;
+use crate::render::fonts::{FontPaths, FontSet};
 use crate::render::image::Screenshot;
 use crate::render::screen::ScreenSnapshot;
 use crate::render::text;
@@ -66,10 +67,16 @@ pub async fn run_png(
     name: String,
     output: Option<PathBuf>,
     stdout: bool,
-    font: Option<String>,
+    font_paths: FontPaths,
     font_size: f32,
     show_cursor: bool,
 ) -> Result<()> {
+    // Resolve fonts first: a bad --font* path fails before touching the daemon.
+    let (fonts, warnings) = FontSet::resolve(&font_paths)?;
+    for w in warnings {
+        eprintln!("{w}");
+    }
+
     ensure_daemon()?;
 
     let response = send_request(&Request::ScreenshotAnsi { name: name.clone() }).await?;
@@ -98,7 +105,7 @@ pub async fn run_png(
         &ansi_bytes,
         rows,
         cols,
-        font,
+        fonts,
         font_size,
         cursor_for_render,
         mouse_held,
@@ -122,7 +129,7 @@ fn build_screenshot(
     ansi_bytes: &[u8],
     rows: u16,
     cols: u16,
-    font: Option<String>,
+    fonts: FontSet,
     font_size: f32,
     mouse_cursor: Option<crate::daemon::protocol::CursorPos>,
     mouse_held: bool,
@@ -131,10 +138,7 @@ fn build_screenshot(
     parser.process(ansi_bytes);
 
     let screen = ScreenSnapshot::from_vt100(parser.screen());
-    let mut screenshot = Screenshot::new(screen).font_size(font_size);
-    if let Some(font_path) = font {
-        screenshot = screenshot.font_path(&font_path);
-    }
+    let mut screenshot = Screenshot::new(screen).fonts(fonts).font_size(font_size);
     if let Some(pos) = mouse_cursor {
         screenshot = screenshot.mouse_cursor(pos.col, pos.row, mouse_held);
     }
@@ -145,11 +149,20 @@ fn build_screenshot(
 #[cfg(test)]
 mod tests {
     use super::build_screenshot;
+    use crate::render::fonts::FontSet;
 
     #[test]
     fn build_screenshot_generates_png_bytes() {
-        let screenshot =
-            build_screenshot(b"\x1b[31mhello\x1b[0m", 4, 20, None, 14.0, None, false).unwrap();
+        let screenshot = build_screenshot(
+            b"\x1b[31mhello\x1b[0m",
+            4,
+            20,
+            FontSet::embedded(),
+            14.0,
+            None,
+            false,
+        )
+        .unwrap();
         let png = screenshot.to_png().unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
@@ -157,8 +170,16 @@ mod tests {
     #[test]
     fn build_screenshot_with_cursor_overlay_still_emits_png() {
         let cursor = Some(crate::daemon::protocol::CursorPos { col: 2, row: 1 });
-        let screenshot =
-            build_screenshot(b"\x1b[31mhello\x1b[0m", 4, 20, None, 14.0, cursor, true).unwrap();
+        let screenshot = build_screenshot(
+            b"\x1b[31mhello\x1b[0m",
+            4,
+            20,
+            FontSet::embedded(),
+            14.0,
+            cursor,
+            true,
+        )
+        .unwrap();
         let png = screenshot.to_png().unwrap();
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
