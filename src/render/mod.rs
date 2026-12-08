@@ -5,12 +5,14 @@
 //! From there, two output paths are available:
 //!
 //! - [`text`] — plain-text or JSON dump of screen contents (used by `tu screenshot`).
-//! - [`image`] — rasterized PNG screenshot using an embedded JetBrains Mono font
-//!   (used by `tu screenshot --png`).
+//! - [`image`] — rasterized PNG screenshot honouring every SGR text attribute, drawn
+//!   with the faces of a [`fonts::FontSet`] (embedded JetBrains Mono, or `--font*`
+//!   overrides) (used by `tu screenshot --png`).
 //!
 //! [`colors`] provides the xterm-256color palette lookup shared by the image renderer.
 
 pub mod colors;
+pub mod fonts;
 pub mod image;
 pub mod screen;
 pub mod text;

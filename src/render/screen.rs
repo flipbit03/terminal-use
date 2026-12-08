@@ -20,19 +20,12 @@ impl From<crate::emu::Color> for Color {
     }
 }
 
-/// SGR text attributes for a single cell.
-///
-/// `bold`, `italic`, and `underline` are captured for completeness but the image renderer
-/// currently only acts on `inverse` (swapping foreground/background colors).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct CellAttributes {
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
-    pub inverse: bool,
-}
+/// SGR text attributes for a single cell: bold, dim, italic, underline style,
+/// inverse, hidden and strikethrough. Shared with the emulator layer so the
+/// snapshot can never silently drop an attribute the emulator tracks.
+pub use crate::emu::{CellAttrs as CellAttributes, UnderlineStyle};
 
-/// A single character cell extracted from the vt100 screen.
+/// A single character cell extracted from the emulator screen ([`crate::emu`]).
 ///
 /// Wide (CJK) characters occupy two columns. The first column holds the character
 /// content; the second is a continuation cell with `is_wide_continuation` set and an
@@ -43,6 +36,8 @@ pub struct Cell {
     pub contents: String,
     pub fg: Color,
     pub bg: Color,
+    /// SGR 58 underline color; `None` means "draw the underline in the foreground".
+    pub underline_color: Option<Color>,
     pub attrs: CellAttributes,
     /// True for the trailing column of a wide character. The renderer must skip
     /// text drawing for these cells but still paint the background.
@@ -55,13 +50,14 @@ impl Default for Cell {
             contents: String::new(),
             fg: Color::Default,
             bg: Color::Default,
+            underline_color: None,
             attrs: CellAttributes::default(),
             is_wide_continuation: false,
         }
     }
 }
 
-/// An owned, `Send`-safe snapshot of the vt100 emulator's visible screen.
+/// An owned, `Send`-safe snapshot of the emulator's visible screen.
 ///
 /// This is the abstraction boundary between the daemon's parser (which holds a borrowed,
 /// non-`Send` `crate::emu::Screen`) and the render pipeline. Construct via
@@ -77,7 +73,8 @@ pub struct ScreenSnapshot {
 }
 
 impl ScreenSnapshot {
-    /// Extract an owned snapshot from a borrowed vt100 screen.
+    /// Extract an owned snapshot from a borrowed emulator screen. (The name
+    /// predates the switch from `vt100` to `alacritty_terminal`.)
     ///
     /// Iterates every cell in the visible area and copies its content, colors, and
     /// attributes. Cells that the parser reports as `None` (which shouldn't happen
@@ -98,12 +95,8 @@ impl ScreenSnapshot {
                     contents: cell.contents().to_string(),
                     fg: cell.fgcolor().into(),
                     bg: cell.bgcolor().into(),
-                    attrs: CellAttributes {
-                        bold: cell.bold(),
-                        italic: cell.italic(),
-                        underline: cell.underline(),
-                        inverse: cell.inverse(),
-                    },
+                    underline_color: cell.underline_color().map(Into::into),
+                    attrs: cell.attrs(),
                     is_wide_continuation: cell.is_wide_continuation(),
                 });
             }

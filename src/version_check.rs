@@ -66,3 +66,19 @@ pub fn release_asset_url(tag: &str) -> Result<String> {
         "https://github.com/{GITHUB_REPO}/releases/download/v{tag}/tu_{os_tag}_{arch_tag}"
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Network smoke test: proves reqwest + its TLS stack can reach GitHub
+    /// and that the latest release tag parses as semver. Dev builds skip
+    /// `tu self update`, so this is the only pre-release exercise of the TLS
+    /// path. Run explicitly with `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore = "hits the network (api.github.com)"]
+    async fn latest_version_is_reachable_over_tls() {
+        let latest = get_latest_version().await.expect("fetch latest release");
+        semver::Version::parse(&latest).expect("latest tag parses as semver");
+    }
+}

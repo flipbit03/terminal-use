@@ -14,7 +14,7 @@ https://github.com/user-attachments/assets/8dd87972-2ef5-4104-9074-52b6ee528e08
 
 ## Features
 
-- **Screen reads**: text or PNG screenshots of the rendered terminal.
+- **Screen reads**: text or PNG screenshots of the rendered terminal. PNGs render colors and text attributes the way a real terminal does: bold, italic, dim, every underline style and color, strikethrough, hidden, inverse.
 - **Keyboard**: type text, send named keys (`Enter`, `F5`, `Ctrl+C`).
 - **Mouse**: click, drag, move, scroll. Find buttons by their label instead of pixel-hunting for coords.
 - **Wait**: block until a regex matches the screen or the screen stops changing.

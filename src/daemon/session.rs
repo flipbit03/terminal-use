@@ -196,75 +196,7 @@ impl Session {
     /// embedding inside a frame (no cursor positioning escapes).
     pub async fn screenshot_cells(&self) -> Vec<String> {
         let parser = self.parser.lock().await;
-        let screen = parser.screen();
-        let mut rows = Vec::with_capacity(self.size.rows as usize);
-
-        for row in 0..self.size.rows {
-            let mut line = String::new();
-            let mut prev_fg = crate::emu::Color::Default;
-            let mut prev_bg = crate::emu::Color::Default;
-            let mut prev_bold = false;
-            let mut prev_inverse = false;
-            let mut prev_underline = false;
-
-            for col in 0..self.size.cols {
-                let cell = screen.cell(row, col).unwrap();
-
-                // Skip wide continuation cells
-                if cell.is_wide_continuation() {
-                    continue;
-                }
-
-                let fg = cell.fgcolor();
-                let bg = cell.bgcolor();
-                let bold = cell.bold();
-                let inverse = cell.inverse();
-                let underline = cell.underline();
-
-                // Emit SGR changes
-                let attrs_changed = fg != prev_fg
-                    || bg != prev_bg
-                    || bold != prev_bold
-                    || inverse != prev_inverse
-                    || underline != prev_underline;
-
-                if attrs_changed {
-                    // Reset and re-apply all active attributes
-                    line.push_str("\x1b[0");
-                    if bold {
-                        line.push_str(";1");
-                    }
-                    if underline {
-                        line.push_str(";4");
-                    }
-                    if inverse {
-                        line.push_str(";7");
-                    }
-                    push_fg_sgr(&mut line, fg);
-                    push_bg_sgr(&mut line, bg);
-                    line.push('m');
-
-                    prev_fg = fg;
-                    prev_bg = bg;
-                    prev_bold = bold;
-                    prev_inverse = inverse;
-                    prev_underline = underline;
-                }
-
-                let ch = cell.contents();
-                if ch.is_empty() {
-                    line.push(' ');
-                } else {
-                    push_sanitized(&mut line, ch);
-                }
-            }
-
-            // Reset at end of row
-            line.push_str("\x1b[0m");
-            rows.push(line);
-        }
-
-        rows
+        formatted_rows(&parser.screen(), self.size.rows, self.size.cols)
     }
 
     /// Get the current cursor position.
@@ -367,38 +299,190 @@ fn push_sanitized(out: &mut String, content: &str) {
     }
 }
 
-fn push_fg_sgr(s: &mut String, color: crate::emu::Color) {
-    match color {
-        crate::emu::Color::Default => {}
-        crate::emu::Color::Idx(i) => {
-            if i < 8 {
-                s.push_str(&format!(";{}", 30 + i));
-            } else if i < 16 {
-                s.push_str(&format!(";{}", 90 + i - 8));
+/// Render each screen row as an SGR-formatted string for `tu monitor`.
+/// Styles go through [`crate::emu::CellStyle::sgr`], the same serializer as
+/// the PNG hand-off, so monitor carries every attribute the emulator tracks.
+/// Each row starts from the default style and ends with a reset.
+pub(crate) fn formatted_rows(screen: &crate::emu::Screen<'_>, rows: u16, cols: u16) -> Vec<String> {
+    let mut out = Vec::with_capacity(rows as usize);
+    for row in 0..rows {
+        let mut line = String::new();
+        let mut prev = crate::emu::CellStyle::default();
+
+        for col in 0..cols {
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
+            // Skip wide continuation cells
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            let style = cell.style();
+            if style != prev {
+                line.push_str(&style.sgr());
+                prev = style;
+            }
+            let ch = cell.contents();
+            if ch.is_empty() {
+                line.push(' ');
             } else {
-                s.push_str(&format!(";38;5;{}", i));
+                push_sanitized(&mut line, ch);
             }
         }
-        crate::emu::Color::Rgb(r, g, b) => {
-            s.push_str(&format!(";38;2;{};{};{}", r, g, b));
-        }
+
+        // Reset at end of row
+        line.push_str("\x1b[0m");
+        out.push(line);
     }
+    out
 }
 
-fn push_bg_sgr(s: &mut String, color: crate::emu::Color) {
-    match color {
-        crate::emu::Color::Default => {}
-        crate::emu::Color::Idx(i) => {
-            if i < 8 {
-                s.push_str(&format!(";{}", 40 + i));
-            } else if i < 16 {
-                s.push_str(&format!(";{}", 100 + i - 8));
-            } else {
-                s.push_str(&format!(";48;5;{}", i));
+#[cfg(test)]
+mod tests {
+    use super::formatted_rows;
+    use crate::emu::Parser;
+
+    #[test]
+    fn monitor_rows_round_trip_every_style() {
+        let original_bytes = crate::emu::attr_tests_matrix();
+        let mut original = Parser::new(8, 80, 0);
+        original.process(original_bytes);
+        let rows = formatted_rows(&original.screen(), 8, 80);
+        let joined = rows.join("\r\n");
+        // Every new attribute is now carried to the host terminal.
+        assert!(joined.contains("\x1b[0;2m"), "dim");
+        assert!(joined.contains("\x1b[0;3m"), "italic");
+        assert!(joined.contains("\x1b[0;9m"), "strike");
+        assert!(joined.contains("\x1b[4:3m"), "curly underline, own CSI");
+        assert!(
+            joined.contains("\x1b[58:5:196m"),
+            "underline color, own CSI"
+        );
+        assert!(
+            joined.contains("\x1b[4:3;58:2::9:8:7m"),
+            "style + truecolor underline color"
+        );
+        // No colon ever shares a CSI with the reset.
+        for seq in joined.split("\x1b[").filter(|q| q.starts_with('0')) {
+            let params = seq.split('m').next().unwrap();
+            assert!(!params.contains(':'), "colon in reset CSI: {params:?}");
+        }
+
+        let mut reparsed = Parser::new(8, 80, 0);
+        reparsed.process(joined.as_bytes());
+        for r in 0..8 {
+            for c in 0..80 {
+                let a = original.screen().cell(r, c).unwrap();
+                let b = reparsed.screen().cell(r, c).unwrap();
+                assert_eq!(a.contents(), b.contents(), "({r},{c})");
+                assert_eq!(a.style(), b.style(), "({r},{c})");
             }
         }
-        crate::emu::Color::Rgb(r, g, b) => {
-            s.push_str(&format!(";48;2;{};{};{}", r, g, b));
+    }
+
+    /// Deterministic xorshift PRNG, so the fuzz below is reproducible.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// One random SGR parameter list: attributes, cancels, all color forms
+    /// (both 38/48/58 separators), underline styles.
+    fn random_sgr(rng: &mut Rng) -> String {
+        let mut params = Vec::new();
+        for _ in 0..1 + rng.below(4) {
+            let p = match rng.below(22) {
+                0 => "0".to_string(),
+                1 => "1".into(),
+                2 => "2".into(),
+                3 => "3".into(),
+                4 => "4".into(),
+                5 => format!("4:{}", rng.below(6)),
+                6 => "7".into(),
+                7 => "8".into(),
+                8 => "9".into(),
+                9 => ["22", "23", "24", "27", "28", "29", "39", "49", "59"][rng.below(9) as usize]
+                    .into(),
+                10 => format!("{}", 30 + rng.below(8)),
+                11 => format!("{}", 90 + rng.below(8)),
+                12 => format!("{}", 40 + rng.below(8)),
+                13 => format!("{}", 100 + rng.below(8)),
+                14 => format!("38;5;{}", rng.below(256)),
+                15 => format!("48;5;{}", rng.below(256)),
+                16 => format!(
+                    "38;2;{};{};{}",
+                    rng.below(256),
+                    rng.below(256),
+                    rng.below(256)
+                ),
+                17 => format!(
+                    "48:2::{}:{}:{}",
+                    rng.below(256),
+                    rng.below(256),
+                    rng.below(256)
+                ),
+                18 => format!("58;5;{}", rng.below(256)),
+                19 => format!(
+                    "58:2::{}:{}:{}",
+                    rng.below(256),
+                    rng.below(256),
+                    rng.below(256)
+                ),
+                20 => format!("58:5:{}", rng.below(256)),
+                _ => format!("38:5:{}", rng.below(256)),
+            };
+            params.push(p);
+        }
+        format!("\x1b[{}m", params.join(";"))
+    }
+
+    #[test]
+    fn fuzz_both_serializers_round_trip_random_sgr() {
+        let mut rng = Rng(0x7475_2d33_3020_7467);
+        for case in 0..400 {
+            let mut input = String::new();
+            for _ in 0..1 + rng.below(12) {
+                input.push_str(&random_sgr(&mut rng));
+                let text = ["ab", "X", " ", "中", "é", "zz z"][rng.below(6) as usize];
+                input.push_str(text);
+                if rng.below(8) == 0 {
+                    input.push_str("\r\n");
+                }
+            }
+            let mut original = Parser::new(6, 24, 0);
+            original.process(input.as_bytes());
+
+            let mut via_png = Parser::new(6, 24, 0);
+            via_png.process(&original.screen().contents_formatted());
+
+            let mut via_monitor = Parser::new(6, 24, 0);
+            via_monitor.process(
+                formatted_rows(&original.screen(), 6, 24)
+                    .join("\r\n")
+                    .as_bytes(),
+            );
+
+            for r in 0..6 {
+                for c in 0..24 {
+                    let o = original.screen().cell(r, c).unwrap();
+                    for (path, p) in [("png", &via_png), ("monitor", &via_monitor)] {
+                        let x = p.screen().cell(r, c).unwrap();
+                        assert_eq!(
+                            (o.contents(), o.style()),
+                            (x.contents(), x.style()),
+                            "case {case} {path} ({r},{c}) input {input:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
