@@ -29,7 +29,7 @@ async fn lock_daemon() -> Result<Option<Flock<std::fs::File>>> {
             Ok(lock) => return Ok(Some(lock)),
             Err((f, _)) => file = f,
         }
-        if server::socket_path().exists() {
+        if server::is_serving() {
             return Ok(None);
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -56,12 +56,14 @@ pub async fn start() -> Result<()> {
         file.set_len(0)?;
         write!(file, "{}", std::process::id())?;
     }
-    // A daemon from before the lock (or one whose pid file outlived it).
+    // A daemon may serve here without holding this lock: one from before
+    // the lock, or one whose lock file was deleted and re-created. Never take
+    // a socket that answers away from it.
+    if server::is_serving() {
+        println!("Daemon is already running.");
+        return Ok(());
+    }
     if server::is_daemon_running() {
-        if server::socket_path().exists() {
-            println!("Daemon is already running.");
-            return Ok(());
-        }
         // Pid alive but no socket: a daemon is mid-teardown (the socket is
         // unlinked before the process exits). Wait briefly for it to die
         // instead of refusing to start — otherwise a concurrent client's
@@ -108,7 +110,7 @@ pub async fn stop() -> Result<()> {
     // No socket to ask (deleted, say) but the daemon holding the lock is
     // alive: it can't be asked, so signal it. Only the lock holder is
     // signalled: a pid file can name a pid since reused by another process.
-    if let Some(pid) = holder {
+    if let Some(pid) = holder.filter(|&pid| is_tu_daemon(pid)) {
         let pid = nix::unistd::Pid::from_raw(pid);
         nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM)
             .with_context(|| format!("stop daemon pid {pid}"))?;
@@ -128,6 +130,26 @@ pub async fn stop() -> Result<()> {
     let _ = std::fs::remove_file(server::pid_path());
     println!("Daemon stopped.");
     Ok(())
+}
+
+/// Whether `pid` runs `tu daemon start` (Linux: from /proc; elsewhere
+/// assumed). Guards the SIGTERM in `stop` against a lock file read in the
+/// instant a starter held the lock without having written its pid yet.
+fn is_tu_daemon(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+        args.windows(2)
+            .any(|w| w == [&b"daemon"[..], &b"start"[..]])
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 pub async fn status() -> Result<()> {

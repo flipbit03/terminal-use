@@ -70,8 +70,9 @@ pub fn lock_holder() -> Option<i32> {
     std::fs::read_to_string(&path).ok()?.trim().parse().ok()
 }
 
-/// Whether a daemon accepts connections on the socket now.
-fn is_serving() -> bool {
+/// Whether a daemon accepts connections on the socket now. The test for
+/// "a daemon is up": the pid file can be missing (deleted) or stale.
+pub fn is_serving() -> bool {
     std::os::unix::net::UnixStream::connect(socket_path()).is_ok()
 }
 
@@ -222,7 +223,7 @@ pub async fn reconcile_daemon_version(expected: &str) -> Result<DaemonVersion> {
 /// warning goes to stderr, since restarting would kill them.
 pub async fn ensure_daemon() -> Result<()> {
     let current = crate::version_check::current_version();
-    if is_daemon_running() && socket_path().exists() {
+    if is_serving() {
         match reconcile_daemon_version(current).await {
             Ok(DaemonVersion::Current | DaemonVersion::NotOlder) => return Ok(()),
             Ok(DaemonVersion::Stale { was, sessions }) => {
@@ -362,7 +363,20 @@ pub async fn run_daemon() -> Result<()> {
         .unwrap_or(28800); // 8 hours
     let idle_timeout_dur = Duration::from_secs(idle_timeout);
 
-    // Every second: check the socket (see below); every 10s: the idle timeout.
+    // Every connection's handler, so shutdown can let running ones answer.
+    let mut handlers = tokio::task::JoinSet::new();
+    let spawn_handler = |handlers: &mut tokio::task::JoinSet<()>, stream| {
+        let mgr = manager.clone();
+        let tx = shutdown_tx.clone();
+        let own = own.clone();
+        handlers.spawn(async move {
+            handle_connection(stream, &mgr, tx, &own).await;
+        });
+    };
+    let my_pid = std::process::id().to_string();
+
+    // Every second: check the socket and pid file (see below); every 10s:
+    // the idle timeout.
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_idle_check = Instant::now();
     loop {
@@ -370,23 +384,21 @@ pub async fn run_daemon() -> Result<()> {
         tokio::select! {
             result = listener.accept() => {
                 match result {
-                    Ok((stream, _)) => {
-                        let mgr = manager.clone();
-                        let tx = shutdown_tx.clone();
-                        let own = own.clone();
-                        tokio::spawn(async move {
-                            handle_connection(stream, &mgr, tx, &own).await;
-                        });
-                    }
+                    Ok((stream, _)) => spawn_handler(&mut handlers, stream),
                     Err(e) => {
                         eprintln!("accept error: {e}");
                     }
                 }
             }
+            Some(_) = handlers.join_next(), if !handlers.is_empty() => {}
             _ = shutdown_rx.recv() => break,
             _ = tick.tick() => {
                 if own.unlinked.load(Ordering::SeqCst) {
                     continue; // shutting down: the socket is gone on purpose
+                }
+                // Restore a deleted pid file (`tu daemon stop` reads it).
+                if std::fs::read_to_string(&pid_file).map_or(true, |c| c.trim() != my_pid) {
+                    let _ = std::fs::write(&pid_file, &my_pid);
                 }
                 match socket_id(&sock) {
                     id if id == own.id() => {}
@@ -412,7 +424,9 @@ pub async fn run_daemon() -> Result<()> {
                 }
             }
         }
-        if rebind {
+        // Re-check: a shutdown granted since the tick took the socket away
+        // on purpose.
+        if rebind && !own.unlinked.load(Ordering::SeqCst) {
             match UnixListener::bind(&sock) {
                 Ok(l) => {
                     listener = l;
@@ -423,11 +437,26 @@ pub async fn run_daemon() -> Result<()> {
         }
     }
 
-    // Remove the socket if it is still ours (the idle-timeout path; a granted
-    // shutdown already unlinked it, and a successor's is left alone). Same
-    // care for the pid file: remove it only if it still holds our pid.
+    // Wind down without dropping anyone. The manager refuses everything from
+    // now on (idempotent after a granted shutdown; the idle path has no
+    // sessions). Take the socket away so no new client connects (only if it
+    // is still ours: a successor's is left alone), answer whatever is still
+    // queued on the listener with SHUTTING_DOWN, which clients retry on a
+    // fresh daemon, and give running requests a moment to answer.
+    manager.lock().await.handle(Request::Shutdown).await;
     own.unlink_once();
-    let my_pid = std::process::id().to_string();
+    while let Ok(Ok((stream, _))) =
+        tokio::time::timeout(Duration::from_millis(20), listener.accept()).await
+    {
+        spawn_handler(&mut handlers, stream);
+    }
+    drop(listener);
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while handlers.join_next().await.is_some() {}
+    })
+    .await;
+
+    // Remove the pid file only if it still holds our pid.
     if std::fs::read_to_string(&pid_file).is_ok_and(|c| c.trim() == my_pid) {
         let _ = std::fs::remove_file(&pid_file);
     }

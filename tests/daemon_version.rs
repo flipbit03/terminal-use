@@ -221,6 +221,8 @@ fn two_versions_in_parallel_converge_without_failures() {
     for c in clients {
         c.join().unwrap();
     }
+    // The newer client finds the daemon idle now, at the latest.
+    assert!(tu_as(&dir, Some("1.1.0"), &["list"]).status.success());
     let status = tu_as(&dir, Some("1.1.0"), &["daemon", "status"]);
     let text = String::from_utf8_lossy(&status.stdout);
     assert!(text.contains("tu 1.1.0"), "{text}");
@@ -246,4 +248,55 @@ fn a_deleted_socket_is_rebound_and_sessions_survive() {
     std::thread::sleep(Duration::from_millis(100));
     let out = tu(&dir, &["daemon", "status"]);
     assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
+}
+
+#[test]
+fn older_clients_survive_an_upgrade_restart() {
+    // A newer client restarting an idle older daemon while clients of the
+    // older version use it: queued requests are answered SHUTTING_DOWN and
+    // retried on a fresh daemon, never dropped (#24 review: 7 of 300 older
+    // clients failed with "connection reset").
+    let (dir, _guard) = runtime_dir("drain");
+    for round in 0..4 {
+        assert!(tu_as(&dir, Some("1.0.0"), &["list"]).status.success());
+        let clients: Vec<_> = (0..16)
+            .map(|i| {
+                let dir = dir.clone();
+                let v = if i % 2 == 0 { "1.0.0" } else { "1.1.0" };
+                std::thread::spawn(move || {
+                    let out = tu_as(&dir, Some(v), &["list"]);
+                    assert!(out.status.success(), "round {round}, {v}: {}", stderr(&out));
+                })
+            })
+            .collect();
+        for c in clients {
+            c.join().unwrap();
+        }
+        assert!(tu_as(&dir, Some("1.1.0"), &["daemon", "stop"])
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn a_daemon_without_its_pid_file_is_still_upgraded() {
+    // With the pid file gone the version check used to be skipped, so the
+    // daemon was never upgraded (#24 review). It's found by its socket now,
+    // and it restores its pid file.
+    let (dir, _guard) = runtime_dir("nopid");
+    assert!(tu_as(&dir, Some("0.9.0"), &["list"]).status.success());
+    std::fs::remove_file(dir.join("tu.pid")).unwrap();
+    let out = tu(&dir, &["list"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("restarting the idle daemon"),
+        "{}",
+        stderr(&out)
+    );
+    let status = tu(&dir, &["daemon", "status"]);
+    assert!(String::from_utf8_lossy(&status.stdout).contains("tu 1.0.0"));
+    // A deleted pid file is written again within a second.
+    std::fs::remove_file(dir.join("tu.pid")).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(dir.join("tu.pid").exists());
 }
