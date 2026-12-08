@@ -137,4 +137,7 @@ flowchart LR
 
 ## License
 
-MIT
+The code is MIT. The fonts embedded for PNG screenshots (`src/render/fonts/`) keep their own licenses:
+
+- JetBrains Mono and Noto Color Emoji: SIL Open Font License 1.1 (`OFL.txt`, `NotoColorEmoji-OFL.txt`)
+- DejaVu Sans / Sans Mono subsets: Bitstream Vera license, DejaVu changes in the public domain (`DejaVu-LICENSE.txt`)

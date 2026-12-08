@@ -18,12 +18,23 @@
 //! 4. otherwise a stand-in built from the closest resolved face: synthetic bold
 //!    (glyph drawn twice, 1px apart) and upright "italic".
 //!
-//! Embedded faces are never mixed with a user `--font`: different advance
-//! widths and baselines would break the cell grid.
+//! Embedded JetBrains Mono faces never stand in for a user `--font`'s faces:
+//! different advance widths and baselines would break the cell grid. (As a
+//! fallback for characters the font lacks it is fitted to the cell, below.)
 //!
-//! The four faces live in one [`FontSet`] so a per-glyph fallback chain (#19)
-//! can later slot in behind [`FontSet::face`] without touching the renderer.
+//! Behind the four faces sits a fallback chain (#19) for characters the face
+//! lacks, used with the embedded faces and with user `--font*` files alike:
+//! DejaVu Sans Mono and DejaVu Sans subsets, then Noto Color Emoji (vector
+//! color glyphs, painted by `render::color`); the three come from
+//! `scripts/update-fallback-fonts.py`. Behind a user font file, embedded
+//! JetBrains Mono Regular comes first (the subsets only hold what it lacks).
+//! Each is [`Fitted`] to the regular face's cell, so fallback glyphs keep the
+//! grid and share its baseline. [`FontSet::pick`] chooses, per cell, the font
+//! its text is drawn with (emoji presentation first);
+//! [`FontSet::shape_sequence`] combines emoji sequences spread over several
+//! cells.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use ab_glyph::{Font, FontArc, FontRef, VariableFont};
@@ -33,6 +44,24 @@ static EMBEDDED_REGULAR: &[u8] = include_bytes!("fonts/JetBrainsMono-Regular.ttf
 static EMBEDDED_BOLD: &[u8] = include_bytes!("fonts/JetBrainsMono-Bold.ttf");
 static EMBEDDED_ITALIC: &[u8] = include_bytes!("fonts/JetBrainsMono-Italic.ttf");
 static EMBEDDED_BOLD_ITALIC: &[u8] = include_bytes!("fonts/JetBrainsMono-BoldItalic.ttf");
+
+/// The fallback chain, in order: DejaVu Sans Mono subset (geometric shapes,
+/// arrows, dingbats, …) and DejaVu Sans subset (Braille, ⟳, …), each holding
+/// only what the fonts before it lack (`scripts/update-fallback-fonts.py`),
+/// then Noto Color Emoji (COLRv1 vector color glyphs), embedded unmodified.
+static FALLBACKS: [&[u8]; 3] = [
+    include_bytes!("fonts/DejaVuSansMono-Fallback.ttf"),
+    include_bytes!("fonts/DejaVuSans-Fallback.ttf"),
+    EMOJI,
+];
+
+/// Noto Color Emoji, COLRv1 (`2D/fonts/Noto-COLRv1.ttf` of googlefonts/noto-emoji
+/// release `v2026-09-24-unicode18_0`).
+static EMOJI: &[u8] = include_bytes!("fonts/NotoColorEmoji-COLRv1.ttf");
+
+/// U+FE0E / U+FE0F: request text / emoji presentation of the character before.
+const TEXT_STYLE: char = '\u{FE0E}';
+const EMOJI_STYLE: char = '\u{FE0F}';
 
 /// The embedded Regular face, for other modules' tests.
 #[cfg(test)]
@@ -113,6 +142,246 @@ impl<F: Font> Font for NoKern<F> {
     fn font_data(&self) -> &[u8] {
         self.0.font_data()
     }
+}
+
+/// A fallback font fitted to the regular face's cell.
+///
+/// ab_glyph sizes a font by `px / (ascent - descent)` and imageproc puts the
+/// baseline at `ascent`, so reporting the regular face's vertical metrics
+/// (converted to this font's units) gives fallback glyphs the same em size and
+/// baseline as the face they stand in for. Horizontally, every glyph with an
+/// advance is centred in the cell, and one wider than the cell is shrunk
+/// (both axes, about the line's centre) to fit. Kerning is off, as in
+/// [`NoKern`].
+#[derive(Clone)]
+struct Fitted {
+    inner: FontRef<'static>,
+    /// The regular face's vertical metrics, in this font's units.
+    ascent: f32,
+    descent: f32,
+    line_gap: f32,
+    /// The advance every glyph is fitted to (one or two cells), in this
+    /// font's units.
+    advance: f32,
+}
+
+impl Fitted {
+    /// `(scale, dx)` for glyph `id`: points map to `x * scale + dx` and
+    /// `cy + (y - cy) * scale`. Zero-advance glyphs (combining marks) are
+    /// left alone, since they are placed relative to the preceding glyph.
+    fn fit(&self, id: ab_glyph::GlyphId) -> (f32, f32) {
+        let adv = self.inner.h_advance_unscaled(id);
+        if adv <= 0.0 {
+            (1.0, 0.0)
+        } else if adv > self.advance {
+            (self.advance / adv, 0.0)
+        } else {
+            (1.0, (self.advance - adv) / 2.0)
+        }
+    }
+
+    fn center_y(&self) -> f32 {
+        (self.ascent + self.descent) / 2.0
+    }
+}
+
+impl Font for Fitted {
+    fn units_per_em(&self) -> Option<f32> {
+        self.inner.units_per_em()
+    }
+    fn ascent_unscaled(&self) -> f32 {
+        self.ascent
+    }
+    fn descent_unscaled(&self) -> f32 {
+        self.descent
+    }
+    fn line_gap_unscaled(&self) -> f32 {
+        self.line_gap
+    }
+    fn italic_angle(&self) -> f32 {
+        self.inner.italic_angle()
+    }
+    fn glyph_id(&self, c: char) -> ab_glyph::GlyphId {
+        self.inner.glyph_id(c)
+    }
+    fn h_advance_unscaled(&self, id: ab_glyph::GlyphId) -> f32 {
+        match self.inner.h_advance_unscaled(id) {
+            adv if adv <= 0.0 => adv,
+            _ => self.advance,
+        }
+    }
+    fn h_side_bearing_unscaled(&self, id: ab_glyph::GlyphId) -> f32 {
+        let (scale, dx) = self.fit(id);
+        self.inner.h_side_bearing_unscaled(id) * scale + dx
+    }
+    fn v_advance_unscaled(&self, id: ab_glyph::GlyphId) -> f32 {
+        self.inner.v_advance_unscaled(id)
+    }
+    fn v_side_bearing_unscaled(&self, id: ab_glyph::GlyphId) -> f32 {
+        self.inner.v_side_bearing_unscaled(id)
+    }
+    fn kern_unscaled(&self, _first: ab_glyph::GlyphId, _second: ab_glyph::GlyphId) -> f32 {
+        0.0
+    }
+    fn outline(&self, id: ab_glyph::GlyphId) -> Option<ab_glyph::Outline> {
+        use ab_glyph::OutlineCurve::{Cubic, Line, Quad};
+        let mut outline = self.inner.outline(id)?;
+        let (scale, dx) = self.fit(id);
+        if scale == 1.0 && dx == 0.0 {
+            return Some(outline);
+        }
+        let cy = self.center_y();
+        let map = |p: ab_glyph::Point| ab_glyph::point(p.x * scale + dx, cy + (p.y - cy) * scale);
+        outline.bounds.min = map(outline.bounds.min);
+        outline.bounds.max = map(outline.bounds.max);
+        for curve in &mut outline.curves {
+            *curve = match *curve {
+                Line(a, b) => Line(map(a), map(b)),
+                Quad(a, b, c) => Quad(map(a), map(b), map(c)),
+                Cubic(a, b, c, d) => Cubic(map(a), map(b), map(c), map(d)),
+            };
+        }
+        Some(outline)
+    }
+    fn glyph_count(&self) -> usize {
+        self.inner.glyph_count()
+    }
+    fn codepoint_ids(&self) -> ab_glyph::CodepointIdIter<'_> {
+        self.inner.codepoint_ids()
+    }
+    fn glyph_raster_image2(
+        &self,
+        _id: ab_glyph::GlyphId,
+        _pixel_size: u16,
+    ) -> Option<ab_glyph::v2::GlyphImage<'_>> {
+        // Bitmaps can't be fitted; the embedded fallbacks have none anyway.
+        None
+    }
+    fn glyph_svg_image(&self, _id: ab_glyph::GlyphId) -> Option<ab_glyph::GlyphSvg<'_>> {
+        None
+    }
+    fn font_data(&self) -> &[u8] {
+        self.inner.font_data()
+    }
+}
+
+/// One fallback font fitted to the regular face's cell.
+#[derive(Clone)]
+pub struct Tier {
+    /// Fitted to one cell and to two (wide characters).
+    pub fonts: [FontArc; 2],
+    fitted: [Fitted; 2],
+    /// Fonts with a GSUB table shape emoji sequences ([`FontSet::shape_sequence`]).
+    shaper: Option<rustybuzz::Face<'static>>,
+    /// Color (COLR) fonts paint color glyphs (`render::color`).
+    color: Option<ttf_parser::Face<'static>>,
+}
+
+impl Tier {
+    /// The color face, when glyph `id` is a color glyph of this font.
+    pub fn color_face(&self, id: ab_glyph::GlyphId) -> Option<&ttf_parser::Face<'static>> {
+        self.color
+            .as_ref()
+            .filter(|f| f.is_color_glyph(ttf_parser::GlyphId(id.0)))
+    }
+
+    /// Font units of glyph `id` to pixels relative to the glyph origin (the
+    /// baseline at x = 0), fitted to `cells` (1 or 2) cells at `scale`, as
+    /// [`Fitted`] fits outlines.
+    pub fn glyph_transform(
+        &self,
+        id: ab_glyph::GlyphId,
+        cells: usize,
+        scale: ab_glyph::PxScale,
+    ) -> tiny_skia::Transform {
+        let fitted = &self.fitted[usize::from(cells >= 2)];
+        let px = scale.y / fitted.height_unscaled();
+        let (k, dx) = fitted.fit(id);
+        let cy = fitted.center_y();
+        tiny_skia::Transform::from_row(px * k, 0.0, 0.0, -px * k, dx * px, -px * cy * (1.0 - k))
+    }
+}
+
+/// The fallback chain fitted to a regular face.
+#[derive(Clone)]
+struct Fallbacks {
+    tiers: Vec<Tier>,
+}
+
+impl std::fmt::Debug for Fallbacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Fallbacks({})", self.tiers.len())
+    }
+}
+
+impl Fallbacks {
+    /// [`FALLBACKS`] fitted to `regular`'s cell. Behind any user font file
+    /// (`user_font`), embedded JetBrains Mono Regular comes first: the DejaVu
+    /// subsets only hold what JetBrains Mono lacks, so without it Cyrillic,
+    /// Greek, `✓` and the like would be missing whenever the user's font
+    /// lacks them. Empty when `regular` reports no units-per-em to convert
+    /// its metrics with.
+    fn fitted_to(regular: &FontArc, user_font: bool) -> Result<Self> {
+        let Some(upem) = regular.units_per_em().filter(|u| *u > 0.0) else {
+            return Ok(Self { tiers: Vec::new() });
+        };
+        let cell = regular.h_advance_unscaled(regular.glyph_id('M'));
+        let mut tiers = Vec::with_capacity(FALLBACKS.len() + 1);
+        let primary = user_font.then_some(EMBEDDED_REGULAR);
+        for bytes in primary.into_iter().chain(FALLBACKS) {
+            let inner = FontRef::try_from_slice(bytes)
+                .map_err(|e| anyhow!("parse embedded fallback font: {e}"))?;
+            let to_fb = inner.units_per_em().unwrap_or(upem) / upem;
+            let fitted = |cells: f32| Fitted {
+                inner: inner.clone(),
+                ascent: regular.ascent_unscaled() * to_fb,
+                descent: regular.descent_unscaled() * to_fb,
+                line_gap: regular.line_gap_unscaled() * to_fb,
+                advance: cell * cells * to_fb,
+            };
+            let fitted = [fitted(1.0), fitted(2.0)];
+            let color = ttf_parser::Face::parse(bytes, 0)
+                .ok()
+                .filter(|f| f.tables().colr.is_some());
+            tiers.push(Tier {
+                fonts: fitted.clone().map(FontArc::new),
+                fitted,
+                // Only the emoji font shapes (sequences), never JetBrains
+                // Mono's code ligatures.
+                shaper: color
+                    .as_ref()
+                    .and_then(|_| rustybuzz::Face::from_slice(bytes, 0))
+                    .filter(|f| f.tables().gsub.is_some()),
+                color,
+            });
+        }
+        Ok(Self { tiers })
+    }
+}
+
+/// An emoji sequence shaped into one glyph (see [`FontSet::shape_sequence`]).
+pub struct Shaped<'a> {
+    pub tier: &'a Tier,
+    pub glyph: ab_glyph::GlyphId,
+}
+
+/// What a cell's text is drawn with (see [`FontSet::pick`]).
+pub struct Pick<'a> {
+    pub font: &'a FontArc,
+    /// The fallback tier `font` belongs to (`None`: the cell's own face).
+    pub tier: Option<&'a Tier>,
+    /// Draw every glyph a second time, offset +1px on x.
+    pub synthetic_bold: bool,
+    /// The cell's text, less any character `font` has no glyph for (so a
+    /// missing variation selector or combining mark is skipped instead of
+    /// drawn as a box) — unless that would leave nothing. A mark the face
+    /// lacks on a base it has is dropped, not taken from a fallback: the
+    /// subsets never hold the base, so no fallback can draw the pair.
+    pub text: Cow<'a, str>,
+}
+
+fn has_glyph(font: &FontArc, c: char) -> bool {
+    font.glyph_id(c).0 != 0
 }
 
 /// One of the four faces a cell can be drawn with.
@@ -239,10 +508,12 @@ impl std::fmt::Debug for Face {
     }
 }
 
-/// The four faces a screen is rendered with.
+/// The four faces a screen is rendered with, plus the fallback chain behind
+/// them.
 #[derive(Debug, Clone)]
 pub struct FontSet {
     faces: [Face; 4],
+    fallbacks: Fallbacks,
 }
 
 impl FontSet {
@@ -259,6 +530,119 @@ impl FontSet {
 
     pub fn regular(&self) -> &Face {
         self.face(FaceKind::Regular)
+    }
+
+    /// `text`, an emoji sequence of several characters (a ZWJ family 👨‍👩‍👧, a
+    /// flag's two regional indicators 🇧🇷, an emoji and its skin tone 👍🏽, a
+    /// keycap 1️⃣, a tag flag), as the one glyph a fallback font's GSUB makes
+    /// of it. `None` when no fallback combines all of it into a single glyph:
+    /// the result may hold invisible leftovers (a variation selector) but no
+    /// `.notdef` and only one glyph with ink.
+    pub fn shape_sequence(&self, text: &str) -> Option<Shaped<'_>> {
+        // Variation selectors only pick a presentation; emoji fonts build
+        // their sequences without them (Noto Color Emoji has no glyph for
+        // U+FE0F, so it would come out as .notdef).
+        let text: String = text.chars().filter(|&c| c != EMOJI_STYLE).collect();
+        // Two characters at least.
+        text.chars().nth(1)?;
+        for tier in &self.fallbacks.tiers {
+            let Some(shaper) = &tier.shaper else {
+                continue;
+            };
+            let mut buffer = rustybuzz::UnicodeBuffer::new();
+            buffer.push_str(&text);
+            buffer.guess_segment_properties();
+            let shaped = rustybuzz::shape(shaper, &[], buffer);
+            let ids: Vec<u16> = shaped
+                .glyph_infos()
+                .iter()
+                .filter_map(|g| u16::try_from(g.glyph_id).ok())
+                .collect();
+            if ids.len() != shaped.len() || ids.contains(&0) {
+                continue;
+            }
+            let mut inked = ids
+                .iter()
+                .map(|&id| ab_glyph::GlyphId(id))
+                .filter(|&id| tier.color_face(id).is_some() || tier.fonts[0].outline(id).is_some());
+            if let (Some(glyph), None) = (inked.next(), inked.next()) {
+                return Some(Shaped { tier, glyph });
+            }
+        }
+        None
+    }
+
+    /// The font `text` (one cell's contents) is drawn with in a `kind` cell:
+    /// the `kind` face when it has every character; else the first fallback
+    /// that has every character, or failing that the first one that has the
+    /// base (first) character if the face lacks it; else the face, whose
+    /// `.notdef` box marks the gap. `wide` fits fallback glyphs to two cells.
+    /// Fallbacks have no bold or italic: bold cells get synthetic bold (not
+    /// color glyphs).
+    ///
+    /// Emoji presentation comes first, as in terminals with color emoji: a
+    /// wide character (emoji such as ⚡ ✅ 😀 are wide; CJK falls through, no
+    /// emoji font has it) or one followed by U+FE0F (❤️) is drawn from the
+    /// color emoji font when it has it, unless U+FE0E asks for text style.
+    pub fn pick<'a>(&'a self, kind: FaceKind, text: &'a str, wide: bool) -> Pick<'a> {
+        let face = self.face(kind);
+        let w = usize::from(wide);
+        let emoji_style = (wide || text.contains(EMOJI_STYLE)) && !text.contains(TEXT_STYLE);
+        if emoji_style {
+            let emoji = self.fallbacks.tiers.iter().find(|t| {
+                t.color.is_some()
+                    && text
+                        .chars()
+                        .filter(|&c| c != EMOJI_STYLE)
+                        .all(|c| has_glyph(&t.fonts[w], c))
+            });
+            if let Some(tier) = emoji {
+                let kept: String = text.chars().filter(|&c| c != EMOJI_STYLE).collect();
+                return Pick {
+                    font: &tier.fonts[w],
+                    tier: Some(tier),
+                    synthetic_bold: false,
+                    text: Cow::Owned(kept),
+                };
+            }
+        }
+        let covers = |font: &FontArc| text.chars().all(|c| has_glyph(font, c));
+        let chain = || self.fallbacks.tiers.iter().map(|t| (&t.fonts[w], t));
+        let fallback = if covers(&face.font) {
+            None
+        } else {
+            chain().find(|(f, _)| covers(f)).or_else(|| {
+                let base = text.chars().next()?;
+                if has_glyph(&face.font, base) {
+                    return None;
+                }
+                chain().find(|(f, _)| has_glyph(f, base))
+            })
+        };
+        let (font, tier, synthetic_bold) = match fallback {
+            Some((f, t)) => (
+                f,
+                Some(t),
+                (face.synthetic_bold || kind.is_bold()) && t.color.is_none(),
+            ),
+            None => (&face.font, None, face.synthetic_bold),
+        };
+        let text = if text.chars().all(|c| has_glyph(font, c)) {
+            Cow::Borrowed(text)
+        } else {
+            let kept: String = text.chars().filter(|&c| has_glyph(font, c)).collect();
+            if kept.is_empty() {
+                Cow::Borrowed(text)
+            } else {
+                Cow::Owned(kept)
+            }
+        };
+        Pick {
+            font,
+            tier,
+            synthetic_bold,
+            text,
+        }
     }
 
     /// Resolve all four faces from the user's `--font*` paths. Returns the set
@@ -363,7 +747,11 @@ impl FontSet {
         }
 
         let faces = slots.map(|f| f.expect("every face resolved"));
-        let set = FontSet { faces };
+        // Any face from a user file (`--font-bold` alone too) may lack what
+        // JetBrains Mono has, so it then leads the fallback chain.
+        let user_font = files.iter().any(Option::is_some);
+        let fallbacks = Fallbacks::fitted_to(&faces[FaceKind::Regular.index()].font, user_font)?;
+        let set = FontSet { faces, fallbacks };
         // Every real face must have a usable `M` advance and line height:
         // the regular face sizes the cell grid (0/NaN would make every cell
         // 0 px wide), and any face with zero vertical metrics scales glyphs
@@ -1001,11 +1389,13 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Every embedded/fixture font file is byte-identical to the JetBrains
-    /// Mono v2.304 release zip (`fonts/ttf/`, `fonts/variable/`, `OFL.txt`).
-    /// When updating the fonts (see CLAUDE.md), update these hashes together.
+    /// Every embedded/fixture font file is byte-identical to its release: the
+    /// JetBrains Mono v2.304 zip (`fonts/ttf/`, `fonts/variable/`, `OFL.txt`)
+    /// and noto-emoji `v2026-09-24-unicode18_0` (`2D/fonts/`). When updating
+    /// the fonts (see CLAUDE.md), update these hashes together. (The DejaVu
+    /// subsets are generated, so not pinned.)
     #[test]
-    fn embedded_files_match_the_v2_304_release_zip() {
+    fn embedded_files_match_their_releases() {
         for (name, bytes, sha) in [
             (
                 "Regular",
@@ -1036,6 +1426,16 @@ pub(crate) mod tests {
                 "Italic[wght] fixture",
                 VARIABLE_ITALIC_FIXTURE,
                 "f115aaa12113718c02ce72864fe6823b87241bc23d3e44cf1220155f861063f2",
+            ),
+            (
+                "NotoColorEmoji-COLRv1.ttf (noto-emoji v2026-09-24-unicode18_0)",
+                EMOJI,
+                "b8e25ea68db82f9e4d0aee921f4420be2be39887bd5c893a2ad98710531f9d0c",
+            ),
+            (
+                "NotoColorEmoji-OFL.txt",
+                include_bytes!("fonts/NotoColorEmoji-OFL.txt"),
+                "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
             ),
             (
                 "OFL.txt",
@@ -1985,5 +2385,196 @@ pub(crate) mod tests {
             err.starts_with("--font-bold-italic: read font file"),
             "{err}"
         );
+    }
+
+    // --- #19: fallback chain ---------------------------------------------
+
+    /// Index of the fallback tier `pick` chose, or `None` for the face itself.
+    fn tier(set: &FontSet, pick: &Pick, wide: bool) -> Option<usize> {
+        set.fallbacks
+            .tiers
+            .iter()
+            .position(|t| std::ptr::eq(pick.font, &t.fonts[usize::from(wide)]))
+    }
+
+    #[test]
+    fn fallback_chain_covers_spinners_jetbrains_mono_lacks() {
+        let set = FontSet::embedded();
+        assert_eq!(set.fallbacks.tiers.len(), 3);
+        assert_eq!(
+            tier(&set, &set.pick(FaceKind::Regular, "M", false), false),
+            None
+        );
+        // ◐◓◑◒ (forestui's spinner) and arrows from DejaVu Sans Mono; Braille
+        // spinners and ⟳ only DejaVu Sans has.
+        for (text, want) in [("◐", 0), ("◒", 0), ("↻", 0), ("⠋", 1), ("⣾", 1), ("⟳", 1)]
+        {
+            let c = text.chars().next().unwrap();
+            assert!(
+                !has_glyph(&set.regular().font, c),
+                "JetBrains Mono gained {text}"
+            );
+            for wide in [false, true] {
+                let pick = set.pick(FaceKind::Regular, text, wide);
+                assert_eq!(tier(&set, &pick, wide), Some(want), "{text}");
+                assert!(!pick.synthetic_bold);
+                assert_eq!(pick.text, text);
+            }
+            // Fallbacks have no bold face: bold cells get synthetic bold.
+            assert!(set.pick(FaceKind::Bold, text, false).synthetic_bold);
+            assert!(set.pick(FaceKind::BoldItalic, text, false).synthetic_bold);
+            assert!(!set.pick(FaceKind::Italic, text, false).synthetic_bold);
+        }
+    }
+
+    /// The fallback subsets hold only what the embedded faces lack, so they
+    /// track the JetBrains Mono release. Fails when JetBrains Mono is updated
+    /// and gains glyphs: rerun `scripts/update-fallback-fonts.py`.
+    #[test]
+    fn fallback_subsets_only_hold_what_jetbrains_mono_lacks() {
+        let primary = FontRef::try_from_slice(EMBEDDED_REGULAR).unwrap();
+        let mut earlier: Vec<FontRef<'_>> = vec![primary];
+        // Noto Color Emoji (the last tier) is embedded unmodified.
+        let (emoji, subsets) = FALLBACKS.split_last().unwrap();
+        assert!(std::ptr::eq(*emoji, EMOJI));
+        for (i, bytes) in subsets.iter().enumerate() {
+            let font = FontRef::try_from_slice(bytes).unwrap();
+            let overlap: Vec<char> = font
+                .codepoint_ids()
+                .map(|(_, c)| c)
+                .filter(|&c| earlier.iter().any(|f| f.glyph_id(c).0 != 0))
+                .collect();
+            assert!(
+                overlap.is_empty(),
+                "fallback {i} repeats {} codepoints an earlier font has (e.g. {:?}): \
+                 regenerate with scripts/update-fallback-fonts.py",
+                overlap.len(),
+                &overlap[..overlap.len().min(5)]
+            );
+            earlier.push(font);
+        }
+    }
+
+    #[test]
+    fn jetbrains_mono_backs_a_user_font() {
+        // A user --font lacking Latin/Cyrillic (here: a DejaVu subset) gets
+        // them from embedded JetBrains Mono, tier 0; the DejaVu tiers and the
+        // emoji font follow.
+        let (set, _) =
+            FontSet::resolve_bytes(files(Some(FALLBACKS[1].to_vec()), None, None, None)).unwrap();
+        assert_eq!(set.fallbacks.tiers.len(), FALLBACKS.len() + 1);
+        for text in ["A", "Ж", "✓", "≤", "α"] {
+            let pick = set.pick(FaceKind::Regular, text, false);
+            assert_eq!(tier(&set, &pick, false), Some(0), "{text}");
+        }
+        assert_eq!(
+            tier(&set, &set.pick(FaceKind::Regular, "◐", false), false),
+            Some(1)
+        );
+        assert!(set
+            .pick(FaceKind::Regular, "😀", true)
+            .tier
+            .is_some_and(|t| t.color.is_some()));
+        // A user --font-bold alone gets the same chain.
+        let (bold_only, _) =
+            FontSet::resolve_bytes(files(None, Some(FALLBACKS[1].to_vec()), None, None)).unwrap();
+        assert_eq!(bold_only.fallbacks.tiers.len(), FALLBACKS.len() + 1);
+        // The embedded set has no such tier: its own face is JetBrains Mono.
+        assert_eq!(FontSet::embedded().fallbacks.tiers.len(), FALLBACKS.len());
+    }
+
+    #[test]
+    fn emoji_presentation_picks_the_color_font() {
+        let set = FontSet::embedded();
+        let color = |p: &Pick| p.tier.is_some_and(|t| t.color.is_some());
+        // Wide emoji are color, even ⚡ that JetBrains Mono has; never
+        // synthetic bold.
+        for text in ["🔥", "😀", "✅", "✨", "⚡"] {
+            assert!(color(&set.pick(FaceKind::Regular, text, true)), "{text}");
+            assert!(!set.pick(FaceKind::Bold, text, true).synthetic_bold);
+        }
+        // Narrow symbols are text style unless U+FE0F asks for emoji.
+        for text in ["❤", "☀", "⚠"] {
+            assert!(!color(&set.pick(FaceKind::Regular, text, false)), "{text}");
+            let emoji = format!("{text}\u{FE0F}");
+            let pick = set.pick(FaceKind::Regular, &emoji, false);
+            assert!(color(&pick), "{emoji:?}");
+            assert_eq!(pick.text, text);
+        }
+        // U+FE0E asks for text style; wide CJK is not emoji.
+        assert!(!color(&set.pick(FaceKind::Regular, "⚡\u{FE0E}", true)));
+        assert!(!color(&set.pick(FaceKind::Regular, "中", true)));
+    }
+
+    #[test]
+    fn emoji_sequences_shape_into_one_glyph() {
+        let set = FontSet::embedded();
+        for seq in [
+            "👨\u{200D}👩\u{200D}👧",                                   // ZWJ family
+            "❤\u{FE0F}\u{200D}🔥", // ZWJ with a variation selector
+            "🇧🇷",                  // flag: two regional indicators
+            "👍🏽",                  // skin tone
+            "1\u{FE0F}\u{20E3}",   // keycap
+            "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}", // tag flag
+        ] {
+            let shaped = set
+                .shape_sequence(seq)
+                .unwrap_or_else(|| panic!("{seq:?} not combined"));
+            assert!(shaped.tier.color_face(shaped.glyph).is_some(), "{seq:?}");
+        }
+        // Different flags are different glyphs.
+        let flag = |s| set.shape_sequence(s).unwrap().glyph;
+        assert_ne!(flag("🇧🇷"), flag("🇺🇸"));
+        // Not sequences: single characters, text, an accent the emoji font lacks.
+        for text in ["😀", "ab", "e\u{301}", "✓\u{FE0F}"] {
+            assert!(set.shape_sequence(text).is_none(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn pick_drops_characters_the_font_lacks_but_keeps_tofu() {
+        let set = FontSet::embedded();
+        // A variation selector the face lacks is skipped, not drawn as a box.
+        let pick = set.pick(FaceKind::Regular, "✓\u{FE0F}", false);
+        assert_eq!(tier(&set, &pick, false), None);
+        assert_eq!(pick.text, "✓");
+        // Nothing has it: the face's .notdef box marks the gap.
+        let pick = set.pick(FaceKind::Regular, "中", true);
+        assert_eq!(tier(&set, &pick, true), None);
+        assert_eq!(pick.text, "中");
+    }
+
+    #[test]
+    fn fallbacks_are_fitted_to_the_regular_cell_and_baseline() {
+        use ab_glyph::ScaleFont;
+        // Embedded set, and a user --font with other metrics.
+        let (variable, _) =
+            FontSet::resolve_bytes(files(Some(VARIABLE_FIXTURE.to_vec()), None, None, None))
+                .unwrap();
+        let (dejavu, _) =
+            FontSet::resolve_bytes(files(Some(FALLBACKS[0].to_vec()), None, None, None)).unwrap();
+        for set in [FontSet::embedded(), variable, dejavu] {
+            let regular = set.regular().font.as_scaled(28.0);
+            let cell = regular.h_advance(regular.glyph_id('M'));
+            for t in &set.fallbacks.tiers {
+                for (cells, font) in [(1.0, &t.fonts[0]), (2.0, &t.fonts[1])] {
+                    let fb = font.as_scaled(28.0);
+                    assert!((fb.ascent() - regular.ascent()).abs() < 1e-3);
+                    assert!((fb.descent() - regular.descent()).abs() < 1e-3);
+                    for c in ['◐', '⠋', '⟳', '🔥'] {
+                        if has_glyph(font, c) && t.color.is_none() {
+                            let adv = fb.h_advance(fb.glyph_id(c));
+                            assert!((adv - cell * cells).abs() < 1e-3, "{c}: {adv}");
+                            // Ink stays inside the cell(s).
+                            let g = fb
+                                .glyph_id(c)
+                                .with_scale_and_position(28.0, ab_glyph::point(0.0, 0.0));
+                            let b = fb.outline_glyph(g).unwrap().px_bounds();
+                            assert!(b.min.x >= -1.0 && b.max.x <= cell * cells + 1.0, "{c}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

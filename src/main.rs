@@ -116,7 +116,10 @@ enum Command {
         /// a matching face in a collection), else is synthesized from it
         /// (bold = glyph drawn twice 1px apart; italic stays upright). If the
         /// face it supplies as Regular is italic, bold is its bold italic.
-        /// Embedded faces are never mixed with a user --font.
+        /// Embedded JetBrains Mono faces never replace its styles. For
+        /// characters this font lacks, the embedded fallbacks still apply,
+        /// fitted to its cell: JetBrains Mono, then DejaVu (symbols such as
+        /// ◐◓ or Braille), then Noto Color Emoji.
         #[arg(long)]
         font: Option<String>,
 
