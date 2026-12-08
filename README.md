@@ -125,6 +125,7 @@ flowchart LR
 - The emulator is alacritty's. It handles the full xterm command set, including modern shell-integration sequences.
 - When the inner app queries terminal capabilities (Device Attributes, cursor reports, terminfo lookups), `tu` answers — so vim, less, mc and friends don't hang on startup waiting for a reply.
 - The daemon auto-starts on first use and auto-exits after 8 hours of inactivity.
+- After an update (`tu self update`), the next command restarts a daemon left over from the older version if it has no sessions. With sessions it keeps serving and each command warns on stderr; `tu daemon stop` restarts it, killing them.
 
 ## Defaults
 

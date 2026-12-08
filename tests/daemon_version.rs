@@ -1,19 +1,30 @@
-//! Issue #24: a daemon left running from another tu version (e.g. across
-//! `tu self update`) is restarted when idle, and warned about when it has
-//! sessions. Fake daemons stand in for the other version, so the test does
-//! not need a second tu build.
+//! Issue #24: a daemon left running from an older tu version (e.g. across
+//! `tu self update`) is restarted when idle and warned about when it has
+//! sessions; a newer one is never downgraded, and a dev build never restarts
+//! a daemon. Fake daemons stand in for other versions, and `TU_DEBUG_VERSION`
+//! (debug builds only) makes this build a given release.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+/// Run this build of tu as `version` (`None`: a dev build, 0.0.0).
+fn tu_as(runtime_dir: &Path, version: Option<&str>, args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tu"));
+    cmd.env("XDG_RUNTIME_DIR", runtime_dir).args(args);
+    match version {
+        Some(v) => cmd.env("TU_DEBUG_VERSION", v),
+        None => cmd.env_remove("TU_DEBUG_VERSION"),
+    };
+    cmd.output().expect("failed to run tu")
+}
+
+/// This build, as release 1.0.0.
 fn tu(runtime_dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_tu"))
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .args(args)
-        .output()
-        .expect("failed to run tu")
+    tu_as(runtime_dir, Some("1.0.0"), args)
 }
 
 /// Stops any real daemon the test started and removes the runtime dir, even
@@ -36,35 +47,44 @@ fn runtime_dir(tag: &str) -> (PathBuf, DaemonGuard) {
 
 /// A fake daemon on `dir`'s socket. `reply` maps a request type to the JSON
 /// response; a request it answers with `{"type":"Ok"}` to a shutdown makes
-/// the fake go away like a real daemon (socket and pid file removed).
-fn fake_daemon(dir: &Path, reply: fn(&str) -> String) {
+/// the fake go away like a real daemon (socket and pid file removed). Returns
+/// the request types it received.
+fn fake_daemon(dir: &Path, reply: fn(&str) -> String) -> Arc<Mutex<Vec<String>>> {
     let sock = dir.join("tu.sock");
     let pid = dir.join("tu.pid");
     let listener = UnixListener::bind(&sock).unwrap();
     // A live pid: this test process.
     std::fs::write(&pid, std::process::id().to_string()).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let mut stream = stream.unwrap();
+            let Ok(mut stream) = stream else { continue };
             let mut line = String::new();
-            BufReader::new(&stream).read_line(&mut line).unwrap();
+            // Connect-only probes (is the socket serving?) send nothing.
+            if BufReader::new(&stream).read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
             let req: serde_json::Value = serde_json::from_str(&line).unwrap();
             let kind = req["type"].as_str().unwrap().to_string();
+            log.lock().unwrap().push(kind.clone());
             let resp = reply(&kind);
             let shutdown = kind.starts_with("Shutdown") && resp == r#"{"type":"Ok"}"#;
             if shutdown {
                 let _ = std::fs::remove_file(&sock);
                 let _ = std::fs::remove_file(&pid);
             }
-            writeln!(stream, "{resp}").unwrap();
+            let _ = writeln!(stream, "{resp}");
             if shutdown {
                 return;
             }
         }
     });
+    seen
 }
 
 const ONE_SESSION: &str = r#"{"type":"SessionList","sessions":[{"name":"busy","pid":1,"alive":true,"exit_code":null,"size":{"cols":80,"rows":24}}]}"#;
+const NO_SESSIONS: &str = r#"{"type":"SessionList","sessions":[]}"#;
 
 fn invalid(kind: &str) -> String {
     format!(r#"{{"type":"Error","message":"Invalid request: unknown variant `{kind}`"}}"#)
@@ -75,10 +95,10 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
-fn busy_daemon_from_another_version_is_kept_and_warned_about() {
+fn busy_older_daemon_is_kept_and_warned_about() {
     let (dir, _guard) = runtime_dir("busy");
     fake_daemon(&dir, |kind| match kind {
-        "Version" => r#"{"type":"Version","version":"0.0.1"}"#.into(),
+        "Version" => r#"{"type":"Version","version":"0.9.0"}"#.into(),
         "ShutdownIfIdle" => r#"{"type":"Busy","sessions":2}"#.into(),
         "List" => ONE_SESSION.into(),
         other => invalid(other),
@@ -86,7 +106,7 @@ fn busy_daemon_from_another_version_is_kept_and_warned_about() {
     let out = tu(&dir, &["list"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let err = stderr(&out);
-    assert!(err.contains("still running tu 0.0.1"), "{err}");
+    assert!(err.contains("still running tu 0.9.0"), "{err}");
     assert!(err.contains("2 session(s)"), "{err}");
     // The request itself still went to the running daemon.
     assert!(String::from_utf8_lossy(&out.stdout).contains("busy"));
@@ -107,18 +127,18 @@ fn busy_daemon_from_before_the_handshake_is_kept_and_warned_about() {
 }
 
 #[test]
-fn idle_daemon_from_another_version_is_restarted() {
+fn idle_older_daemon_is_restarted() {
     for (tag, reply) in [
         (
             "idle",
             (|kind: &str| match kind {
-                "Version" => r#"{"type":"Version","version":"0.0.1"}"#.into(),
+                "Version" => r#"{"type":"Version","version":"0.9.0"}"#.into(),
                 "ShutdownIfIdle" => r#"{"type":"Ok"}"#.into(),
                 other => invalid(other),
             }) as fn(&str) -> String,
         ),
         ("oldidle", |kind: &str| match kind {
-            "List" => r#"{"type":"SessionList","sessions":[]}"#.into(),
+            "List" => NO_SESSIONS.into(),
             "Shutdown" => r#"{"type":"Ok"}"#.into(),
             other => invalid(other),
         }),
@@ -128,17 +148,102 @@ fn idle_daemon_from_another_version_is_restarted() {
         let out = tu(&dir, &["list"]);
         assert!(out.status.success(), "{tag}: {}", stderr(&out));
         assert!(
-            stderr(&out).contains("restarted the idle daemon"),
+            stderr(&out).contains("restarting the idle daemon"),
             "{tag}: {}",
             stderr(&out)
         );
         // A real daemon of this build now serves.
         let status = tu(&dir, &["daemon", "status"]);
         let text = String::from_utf8_lossy(&status.stdout);
-        assert!(
-            text.contains(&format!("tu {}", env!("CARGO_PKG_VERSION"))),
-            "{tag}: {text}"
-        );
-        assert!(!text.contains("It is not this tu"), "{tag}: {text}");
+        assert!(text.contains("tu 1.0.0"), "{tag}: {text}");
+        assert!(!text.contains("It is"), "{tag}: {text}");
     }
+}
+
+#[test]
+fn newer_daemon_is_never_downgraded_and_dev_builds_restart_nothing() {
+    // A daemon newer than the client, and an older one asked by a dev build:
+    // neither is restarted (no ShutdownIfIdle) nor warned about, and the
+    // request is served by it.
+    for (tag, client, daemon) in [("newer", Some("1.0.0"), "2.0.0"), ("dev", None, "0.9.0")] {
+        let (dir, _guard) = runtime_dir(tag);
+        let seen = fake_daemon(
+            &dir,
+            match daemon {
+                "2.0.0" => |kind: &str| match kind {
+                    "Version" => r#"{"type":"Version","version":"2.0.0"}"#.into(),
+                    "List" => ONE_SESSION.into(),
+                    _ => r#"{"type":"Ok"}"#.into(),
+                },
+                _ => |kind: &str| match kind {
+                    "Version" => r#"{"type":"Version","version":"0.9.0"}"#.into(),
+                    "List" => ONE_SESSION.into(),
+                    _ => r#"{"type":"Ok"}"#.into(),
+                },
+            },
+        );
+        let out = tu_as(&dir, client, &["list"]);
+        assert!(out.status.success(), "{tag}: {}", stderr(&out));
+        assert_eq!(stderr(&out), "", "{tag}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("busy"),
+            "{tag}"
+        );
+        assert_eq!(*seen.lock().unwrap(), ["Version", "List"], "{tag}");
+    }
+}
+
+#[test]
+fn two_versions_in_parallel_converge_without_failures() {
+    // Clients of an older and a newer release, interleaved: the older never
+    // restarts the newer's daemon, so no command fails and the daemon ends up
+    // on the newer version (#24 review: each used to restart the other's).
+    let (dir, _guard) = runtime_dir("mixed");
+    let clients: Vec<_> = ["1.0.0", "1.1.0"]
+        .into_iter()
+        .map(|v| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                for i in 0..15 {
+                    let name = format!("s{v}-{i}");
+                    for args in [
+                        vec!["list"],
+                        vec!["run", "--name", &name, "--", "cat"],
+                        vec!["kill", "--name", &name],
+                    ] {
+                        let out = tu_as(&dir, Some(v), &args);
+                        assert!(out.status.success(), "{v} {args:?}: {}", stderr(&out));
+                    }
+                }
+            })
+        })
+        .collect();
+    for c in clients {
+        c.join().unwrap();
+    }
+    let status = tu_as(&dir, Some("1.1.0"), &["daemon", "status"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(text.contains("tu 1.1.0"), "{text}");
+}
+
+#[test]
+fn a_deleted_socket_is_rebound_and_sessions_survive() {
+    // A daemon whose socket file vanished (by hand, a /tmp cleaner) used to
+    // stay alive unreachable, holding the daemon lock: every later command
+    // failed (#24 review). It now binds the socket again within a second.
+    let (dir, _guard) = runtime_dir("rebind");
+    assert!(tu(&dir, &["run", "--name", "keep", "--", "cat"])
+        .status
+        .success());
+    std::fs::remove_file(dir.join("tu.sock")).unwrap();
+    let out = tu(&dir, &["list"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("keep"));
+    // And `daemon stop` still finds and stops it, socket or not.
+    std::fs::remove_file(dir.join("tu.sock")).unwrap();
+    let out = tu(&dir, &["daemon", "stop"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    std::thread::sleep(Duration::from_millis(100));
+    let out = tu(&dir, &["daemon", "status"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not running"));
 }

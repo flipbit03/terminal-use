@@ -1,13 +1,11 @@
 use anyhow::Result;
 
 use crate::daemon::protocol::{Request, Response};
-use crate::daemon::server::{ensure_daemon, send_request};
+use crate::daemon::server::request;
 use crate::output::Format;
 
 pub async fn run(format: Format) -> Result<()> {
-    ensure_daemon().await?;
-
-    match send_request(&Request::List).await? {
+    match request(&Request::List).await? {
         Response::SessionList { sessions } => {
             match format {
                 Format::Human => {

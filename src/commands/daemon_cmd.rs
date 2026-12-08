@@ -21,8 +21,9 @@ async fn lock_daemon() -> Result<Option<Flock<std::fs::File>>> {
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
-    // Held by a daemon that is starting up (socket not bound yet) or tearing
-    // down (socket already unlinked): wait for either outcome.
+    // Held by a daemon that is starting up (socket not bound yet), tearing
+    // down (socket already unlinked), or re-binding a deleted socket (it
+    // checks every second): wait for any of those.
     for _ in 0..300 {
         match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
             Ok(lock) => return Ok(Some(lock)),
@@ -33,14 +34,28 @@ async fn lock_daemon() -> Result<Option<Flock<std::fs::File>>> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    anyhow::bail!("another daemon holds {} and is not serving", path.display())
+    match server::lock_holder() {
+        Some(pid) => anyhow::bail!(
+            "daemon pid {pid} holds {} but does not serve; `tu daemon stop` stops it",
+            path.display()
+        ),
+        None => anyhow::bail!("another daemon holds {} and is not serving", path.display()),
+    }
 }
 
 pub async fn start() -> Result<()> {
-    let Some(_lock) = lock_daemon().await? else {
+    let Some(lock) = lock_daemon().await? else {
         println!("Daemon is already running.");
         return Ok(());
     };
+    // Record the holder, so `stop`/`status` can find this daemon even when
+    // its socket or pid file is gone.
+    {
+        use std::io::Write;
+        let mut file: &std::fs::File = &lock;
+        file.set_len(0)?;
+        write!(file, "{}", std::process::id())?;
+    }
     // A daemon from before the lock (or one whose pid file outlived it).
     if server::is_daemon_running() {
         if server::socket_path().exists() {
@@ -67,45 +82,70 @@ pub async fn start() -> Result<()> {
 }
 
 pub async fn stop() -> Result<()> {
-    if !server::is_daemon_running() {
+    let holder = server::lock_holder();
+    if !server::is_daemon_running() && holder.is_none() {
         println!("Daemon is not running.");
         return Ok(());
     }
 
-    match server::send_request(&Request::Shutdown).await {
-        Ok(Response::Error { message }) => anyhow::bail!("{message}"),
-        // Daemon acknowledged — wait for it to actually die below.
-        Ok(_) => {}
-        Err(_) => {
-            // Connect/read failed. If the socket is gone there is no daemon to
-            // talk to: either it already tore down, or the pid file is stale
-            // (daemon SIGKILLed, pid since reused by an unrelated process) —
-            // in which case polling that pid would spin 2s and fail. Clean up
-            // and report stopped; the daemon-side guard means a still-dying
-            // daemon won't clobber files created after this.
-            if !server::socket_path().exists() {
-                let _ = std::fs::remove_file(server::pid_path());
-                println!("Daemon stopped.");
-                return Ok(());
+    if server::socket_path().exists() {
+        match server::send_request(&Request::Shutdown).await {
+            Ok(Response::Error { message }) => anyhow::bail!("{message}"),
+            // Acknowledged: wait until the pid is gone, so chains like
+            // `tu daemon stop && tu run ...` can never reach the dying daemon.
+            Ok(_) => {
+                if server::wait_for_daemon_exit().await {
+                    println!("Daemon stopped.");
+                    return Ok(());
+                }
+                anyhow::bail!("daemon acknowledged shutdown but did not exit within 2s")
             }
-            // Socket still present: connection was likely torn down by the
-            // shutdown itself — fall through and wait for the pid to die.
+            // Couldn't talk to it: stop the lock holder below, if any.
+            Err(_) => {}
         }
     }
 
-    // Wait until the pid is gone so chains like `tu daemon stop && tu run ...`
-    // can never reach the dying daemon.
-    if server::wait_for_daemon_exit().await {
-        println!("Daemon stopped.");
-        return Ok(());
+    // No socket to ask (deleted, say) but the daemon holding the lock is
+    // alive: it can't be asked, so signal it. Only the lock holder is
+    // signalled: a pid file can name a pid since reused by another process.
+    if let Some(pid) = holder {
+        let pid = nix::unistd::Pid::from_raw(pid);
+        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM)
+            .with_context(|| format!("stop daemon pid {pid}"))?;
+        for _ in 0..200 {
+            if nix::sys::signal::kill(pid, None).is_err() {
+                println!("Daemon stopped.");
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("daemon pid {pid} did not exit within 2s of SIGTERM");
     }
-    anyhow::bail!("daemon acknowledged shutdown but did not exit within 2s")
+
+    // A pid file but no lock holder and no socket: a daemon from before the
+    // lock that already tore down, or a stale pid file (the pid since reused
+    // by an unrelated process). Clean up.
+    let _ = std::fs::remove_file(server::pid_path());
+    println!("Daemon stopped.");
+    Ok(())
 }
 
 pub async fn status() -> Result<()> {
-    if server::is_daemon_running() {
-        let pid_file = server::pid_path();
-        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+    let holder = server::lock_holder();
+    if !server::socket_path().exists() {
+        if let Some(pid) = holder {
+            println!(
+                "Daemon pid {pid} is running but unreachable (its socket is gone; it re-binds \
+                 within a second unless hung). `tu daemon stop` stops it."
+            );
+            return Ok(());
+        }
+    }
+    if server::is_daemon_running() || holder.is_some() {
+        let pid = std::fs::read_to_string(server::pid_path())
+            .ok()
+            .or(holder.map(|p| p.to_string()))
+            .unwrap_or_default();
         // Some(None): a daemon from before the version handshake.
         let version = match server::send_request(&Request::Version).await {
             Ok(Response::Version { version }) => Some(Some(version)),
@@ -121,11 +161,15 @@ pub async fn status() -> Result<()> {
             None => println!("Daemon is running (pid {}).", pid.trim()),
         }
         let current = crate::version_check::current_version();
-        if version.is_some_and(|v| v.as_deref() != Some(current)) {
-            println!(
-                "It is not this tu ({current}): the next command restarts it if it has no \
-                 sessions; otherwise `tu daemon stop` does, killing them."
-            );
+        if let Some(v) = version.filter(|v| v.as_deref() != Some(current)) {
+            if server::should_upgrade(&v, current) {
+                println!(
+                    "It is older than this tu ({current}): the next command restarts it if it \
+                     has no sessions; otherwise `tu daemon stop` does, killing them."
+                );
+            } else {
+                println!("It is not this tu ({current}), which leaves it running.");
+            }
         }
 
         // Get session count

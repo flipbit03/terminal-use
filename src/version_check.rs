@@ -25,7 +25,18 @@ pub async fn get_latest_version() -> Result<String> {
 }
 
 /// Returns the current compiled-in version of tu.
+///
+/// Debug builds only: `TU_DEBUG_VERSION` overrides it, so tests can run a
+/// client and its daemon as specific versions (the daemon handshake, #24).
+/// Release builds ignore the variable.
 pub fn current_version() -> &'static str {
+    #[cfg(debug_assertions)]
+    {
+        static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(v) = OVERRIDE.get_or_init(|| std::env::var("TU_DEBUG_VERSION").ok()) {
+            return v;
+        }
+    }
     env!("CARGO_PKG_VERSION")
 }
 

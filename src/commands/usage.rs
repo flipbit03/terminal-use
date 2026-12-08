@@ -55,7 +55,7 @@ COMMANDS:
     --timeout <ms>                  Max wait (default: 5000)
 
   monitor                         Live read-only view of a session (← → or click a tab to switch)
-  daemon start|stop|status        Manage background daemon
+  daemon start|stop|status        Manage background daemon (auto-restarted when idle after an update)
   self update [--check]          Update tu to the latest version
 
 MOUSE CURSOR DISPLAY:

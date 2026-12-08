@@ -1,7 +1,7 @@
 use anyhow::Result;
 
 use crate::daemon::protocol::{Request, Response};
-use crate::daemon::server::{ensure_daemon, send_request};
+use crate::daemon::server::request;
 
 pub async fn run(
     name: String,
@@ -9,9 +9,7 @@ pub async fn run(
     text_pattern: Option<String>,
     timeout_ms: u64,
 ) -> Result<()> {
-    ensure_daemon().await?;
-
-    match send_request(&Request::Wait {
+    match request(&Request::Wait {
         name,
         stable_ms,
         text_pattern,

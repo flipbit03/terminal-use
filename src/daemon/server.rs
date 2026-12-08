@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -9,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio::time::{Duration, Instant};
 
 use crate::daemon::manager::SessionManager;
-use crate::daemon::protocol::{Request, Response};
+use crate::daemon::protocol::{is_shutting_down, Request, Response};
 
 /// Returns the socket path for the daemon.
 pub fn socket_path() -> PathBuf {
@@ -43,7 +45,38 @@ pub fn is_daemon_running() -> bool {
     false
 }
 
-/// Start the daemon as a background process.
+/// `(device, inode)` of the socket file at `path`: tells this daemon's own
+/// socket apart from one bound there since.
+fn socket_id(path: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
+}
+
+/// The pid of the daemon holding the daemon lock (`tu daemon start` writes
+/// it into the lock file), or `None` when no process holds the lock.
+pub fn lock_holder() -> Option<i32> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = lock_path();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&path)
+        .ok()?;
+    // Taking the lock means nobody holds it; it's released on drop.
+    if nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock).is_ok() {
+        return None;
+    }
+    std::fs::read_to_string(&path).ok()?.trim().parse().ok()
+}
+
+/// Whether a daemon accepts connections on the socket now.
+fn is_serving() -> bool {
+    std::os::unix::net::UnixStream::connect(socket_path()).is_ok()
+}
+
+/// Start the daemon as a background process and wait until it serves. The
+/// wait covers `tu daemon start` waiting for a dying daemon's lock (3s).
 pub fn start_daemon_background() -> Result<()> {
     let exe = std::env::current_exe().context("cannot find own executable")?;
     std::process::Command::new(exe)
@@ -55,14 +88,20 @@ pub fn start_daemon_background() -> Result<()> {
         .spawn()
         .context("failed to spawn daemon")?;
 
-    let sock = socket_path();
-    for _ in 0..50 {
-        if sock.exists() {
+    for _ in 0..100 {
+        if is_serving() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-
+    // The spawned daemon's stderr is /dev/null: say why it didn't come up.
+    if let Some(pid) = lock_holder() {
+        anyhow::bail!(
+            "daemon pid {pid} holds {} but does not answer on {}; `tu daemon stop` stops it",
+            lock_path().display(),
+            socket_path().display()
+        );
+    }
     anyhow::bail!("daemon did not start in time")
 }
 
@@ -85,15 +124,20 @@ pub async fn wait_for_daemon_exit() -> bool {
 pub enum DaemonVersion {
     /// The daemon runs the expected version.
     Current,
-    /// It ran another version (`None`: one older than the version handshake)
-    /// with no sessions, so it was stopped; the next request starts a fresh
-    /// daemon from the current binary.
+    /// It runs a version that is not older than the expected one (or the
+    /// expected one is a dev build): it is left alone, never downgraded.
+    NotOlder,
+    /// It ran an older version (`None`: one from before the version
+    /// handshake) with no sessions, so it was stopped; the next request
+    /// starts a fresh daemon from the current binary.
     Stopped { was: Option<String> },
-    /// It runs another version but has sessions, so it was left running.
+    /// It runs an older version but has sessions, so it was left running.
     Stale {
         was: Option<String>,
         sessions: usize,
     },
+    /// It was already shutting down, and has exited.
+    Gone,
 }
 
 /// "tu 1.5.1", or a description of a daemon too old to report its version.
@@ -104,22 +148,48 @@ pub fn describe_version(version: &Option<String>) -> String {
     }
 }
 
+/// Whether a daemon running `was` (`None`: from before the handshake) should
+/// make way for `expected`. Only upgrades: with two installs side by side,
+/// each restarting the other's daemon would make commands fail at random.
+/// A dev build (0.0.0) never restarts a daemon.
+pub fn should_upgrade(was: &Option<String>, expected: &str) -> bool {
+    if expected == "0.0.0" {
+        return false;
+    }
+    match was {
+        Some(v) => crate::version_check::is_newer(v, expected),
+        None => true,
+    }
+}
+
 /// Compare the running daemon's version with `expected` (the binary that will
-/// serve from now on) and, when they differ and the daemon has no sessions,
+/// serve from now on) and, when the daemon is older and has no sessions,
 /// stop it. A daemon with sessions is never stopped: they would die with it.
 pub async fn reconcile_daemon_version(expected: &str) -> Result<DaemonVersion> {
     let was = match send_request(&Request::Version).await? {
         Response::Version { version } if version == expected => return Ok(DaemonVersion::Current),
         Response::Version { version } => Some(version),
+        Response::Error { message } if is_shutting_down(&message) => {
+            wait_for_daemon_exit().await;
+            return Ok(DaemonVersion::Gone);
+        }
         // A daemon from before the handshake rejects the request type.
         Response::Error { message } if message.starts_with("Invalid request") => None,
         other => anyhow::bail!("unexpected daemon response to Version: {other:?}"),
     };
+    if !should_upgrade(&was, expected) {
+        return Ok(DaemonVersion::NotOlder);
+    }
     let stopped = if was.is_some() {
-        // Atomic on the daemon side: no session can be created in between.
+        // Atomic on the daemon side: no session can be created in between,
+        // and only the first of concurrent requests is granted.
         match send_request(&Request::ShutdownIfIdle).await? {
             Response::Ok => true,
             Response::Busy { sessions } => return Ok(DaemonVersion::Stale { was, sessions }),
+            Response::Error { message } if is_shutting_down(&message) => {
+                wait_for_daemon_exit().await;
+                return Ok(DaemonVersion::Gone);
+            }
             other => anyhow::bail!("unexpected daemon response to ShutdownIfIdle: {other:?}"),
         }
     } else {
@@ -145,21 +215,16 @@ pub async fn reconcile_daemon_version(expected: &str) -> Result<DaemonVersion> {
     Ok(DaemonVersion::Stopped { was })
 }
 
-/// Ensure a daemon running this binary's version is up, starting it if needed.
+/// Ensure a daemon is up, starting it if needed.
 ///
-/// A daemon left over from another version (e.g. before `tu self update`) is
+/// A daemon left over from an older version (e.g. before `tu self update`) is
 /// restarted when it has no sessions; with sessions it keeps serving and a
 /// warning goes to stderr, since restarting would kill them.
 pub async fn ensure_daemon() -> Result<()> {
+    let current = crate::version_check::current_version();
     if is_daemon_running() && socket_path().exists() {
-        let current = crate::version_check::current_version();
         match reconcile_daemon_version(current).await {
-            Ok(DaemonVersion::Stopped { was }) => {
-                eprintln!(
-                    "tu: restarted the idle daemon ({} -> tu {current})",
-                    describe_version(&was)
-                );
-            }
+            Ok(DaemonVersion::Current | DaemonVersion::NotOlder) => return Ok(()),
             Ok(DaemonVersion::Stale { was, sessions }) => {
                 eprintln!(
                     "tu: warning: the daemon is still running {} (this is tu {current}) and \
@@ -168,19 +233,52 @@ pub async fn ensure_daemon() -> Result<()> {
                 );
                 return Ok(());
             }
-            Ok(DaemonVersion::Current) => return Ok(()),
-            // The daemon went away meanwhile (e.g. a concurrent client
-            // restarted it): start one below.
+            Ok(DaemonVersion::Stopped { was }) => {
+                eprintln!(
+                    "tu: restarting the idle daemon ({} -> tu {current})",
+                    describe_version(&was)
+                );
+            }
+            // Gone, or the daemon went away meanwhile (e.g. a concurrent
+            // client restarted it): start one below.
+            Ok(DaemonVersion::Gone) => {}
             Err(_) if !socket_path().exists() => {}
             // Otherwise let the actual request deal with the daemon as it is.
             Err(_) => return Ok(()),
         }
     }
-    let sock = socket_path();
-    if sock.exists() {
-        let _ = std::fs::remove_file(&sock);
-    }
+    // Several clients may get here at once: the daemon lock lets one daemon
+    // start, and every client waits until it serves.
     start_daemon_background()
+}
+
+/// Whether `err` (from [`send_request`]) means no daemon was listening: the
+/// request never reached one, so it is safe to retry.
+fn is_unreachable(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            )
+        })
+    })
+}
+
+/// [`ensure_daemon`], then send `req`. Retried once on a fresh daemon when the
+/// request certainly did not run: the daemon went away before it connected
+/// (a concurrent client restarted it), or refused it while shutting down.
+pub async fn request(req: &Request) -> Result<Response> {
+    ensure_daemon().await?;
+    match send_request(req).await {
+        Err(e) if is_unreachable(&e) => {}
+        Ok(Response::Error { message }) if is_shutting_down(&message) => {
+            wait_for_daemon_exit().await;
+        }
+        other => return other,
+    }
+    ensure_daemon().await?;
+    send_request(req).await
 }
 
 /// Send a request to the daemon and receive a response.
@@ -211,18 +309,50 @@ pub async fn send_request(req: &Request) -> Result<Response> {
     Ok(response)
 }
 
-/// Run the daemon server (foreground — called from `daemon start`).
+/// The socket this daemon serves, shared with connection handlers: a granted
+/// shutdown unlinks it once, and only while the path still holds this
+/// daemon's socket (never one a successor has bound since).
+struct OwnSocket {
+    path: PathBuf,
+    id: std::sync::Mutex<Option<(u64, u64)>>,
+    unlinked: AtomicBool,
+}
+
+impl OwnSocket {
+    fn id(&self) -> Option<(u64, u64)> {
+        *self.id.lock().expect("socket id lock")
+    }
+
+    fn unlink_once(&self) {
+        if !self.unlinked.swap(true, Ordering::SeqCst)
+            && self.id().is_some()
+            && socket_id(&self.path) == self.id()
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Run the daemon server (foreground — called from `daemon start`, which
+/// holds the daemon lock for the life of the process).
 pub async fn run_daemon() -> Result<()> {
     let sock = socket_path();
     let pid_file = pid_path();
 
+    // We hold the daemon lock, so no daemon that takes it is serving here: a
+    // socket file at the path is stale.
     if sock.exists() {
         let _ = std::fs::remove_file(&sock);
     }
 
     std::fs::write(&pid_file, std::process::id().to_string())?;
 
-    let listener = UnixListener::bind(&sock).context("bind socket")?;
+    let mut listener = UnixListener::bind(&sock).context("bind socket")?;
+    let own = Arc::new(OwnSocket {
+        path: sock.clone(),
+        id: std::sync::Mutex::new(socket_id(&sock)),
+        unlinked: AtomicBool::new(false),
+    });
     let manager = Arc::new(Mutex::new(SessionManager::new()));
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel::<()>(1);
 
@@ -232,16 +362,20 @@ pub async fn run_daemon() -> Result<()> {
         .unwrap_or(28800); // 8 hours
     let idle_timeout_dur = Duration::from_secs(idle_timeout);
 
-    let mut shutdown_requested = false;
+    // Every second: check the socket (see below); every 10s: the idle timeout.
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_idle_check = Instant::now();
     loop {
+        let mut rebind = false;
         tokio::select! {
             result = listener.accept() => {
                 match result {
                     Ok((stream, _)) => {
                         let mgr = manager.clone();
                         let tx = shutdown_tx.clone();
+                        let own = own.clone();
                         tokio::spawn(async move {
-                            handle_connection(stream, &mgr, tx).await;
+                            handle_connection(stream, &mgr, tx, &own).await;
                         });
                     }
                     Err(e) => {
@@ -249,27 +383,50 @@ pub async fn run_daemon() -> Result<()> {
                     }
                 }
             }
-            _ = shutdown_rx.recv() => {
-                shutdown_requested = true;
-                break;
-            }
-            _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                let mgr = manager.lock().await;
-                if mgr.session_count() == 0 && mgr.idle_duration() >= idle_timeout_dur {
-                    drop(mgr);
-                    break;
+            _ = shutdown_rx.recv() => break,
+            _ = tick.tick() => {
+                if own.unlinked.load(Ordering::SeqCst) {
+                    continue; // shutting down: the socket is gone on purpose
                 }
+                match socket_id(&sock) {
+                    id if id == own.id() => {}
+                    // Deleted (by hand, a /tmp cleaner, ...): this daemon still
+                    // holds the lock, so no other can start. Bind again rather
+                    // than keep running unreachable.
+                    None => rebind = true,
+                    // Another daemon bound the path (one that takes no lock: tu
+                    // before 1.6). Nothing can reach this one any more: stop it,
+                    // and its sessions, instead of lingering.
+                    Some(_) => {
+                        manager.lock().await.handle(Request::Shutdown).await;
+                        break;
+                    }
+                }
+                if last_idle_check.elapsed() >= Duration::from_secs(10) {
+                    last_idle_check = Instant::now();
+                    let mgr = manager.lock().await;
+                    if mgr.session_count() == 0 && mgr.idle_duration() >= idle_timeout_dur {
+                        drop(mgr);
+                        break;
+                    }
+                }
+            }
+        }
+        if rebind {
+            match UnixListener::bind(&sock) {
+                Ok(l) => {
+                    listener = l;
+                    *own.id.lock().expect("socket id lock") = socket_id(&sock);
+                }
+                Err(e) => eprintln!("re-bind {}: {e}", sock.display()),
             }
         }
     }
 
-    // On Shutdown the connection handler already unlinked the socket (before
-    // replying), and a replacement daemon may have bound a new one since —
-    // only remove it ourselves in the idle-timeout path. Same care for the
-    // pid file: remove it only if it still holds our pid.
-    if !shutdown_requested {
-        let _ = std::fs::remove_file(&sock);
-    }
+    // Remove the socket if it is still ours (the idle-timeout path; a granted
+    // shutdown already unlinked it, and a successor's is left alone). Same
+    // care for the pid file: remove it only if it still holds our pid.
+    own.unlink_once();
     let my_pid = std::process::id().to_string();
     if std::fs::read_to_string(&pid_file).is_ok_and(|c| c.trim() == my_pid) {
         let _ = std::fs::remove_file(&pid_file);
@@ -281,6 +438,7 @@ async fn handle_connection(
     stream: tokio::net::UnixStream,
     manager: &Mutex<SessionManager>,
     shutdown_tx: tokio::sync::mpsc::Sender<()>,
+    own: &OwnSocket,
 ) {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
@@ -339,7 +497,7 @@ async fn handle_connection(
     // connect to (and create sessions on) a dying daemon. The reply still
     // flushes fine over the already-accepted connection.
     if is_shutdown {
-        let _ = std::fs::remove_file(socket_path());
+        own.unlink_once();
     }
 
     let mut json = serde_json::to_string(&response).unwrap();

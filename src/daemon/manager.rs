@@ -6,7 +6,7 @@ use tokio::time::{Duration, Instant};
 
 use crate::daemon::protocol::{
     MouseAction, MouseButton, MouseEncoding, MouseEventKind, MouseLastEvent, MouseMode, MouseMods,
-    MouseTarget, Request, Response, SessionInfo, TermSize,
+    MouseTarget, Request, Response, SessionInfo, TermSize, SHUTTING_DOWN,
 };
 use crate::daemon::session::Session;
 use crate::mouse::{self, WireEvent};
@@ -30,6 +30,15 @@ impl SessionManager {
     /// Process a request and return a response.
     pub async fn handle(&mut self, req: Request) -> Response {
         self.last_activity = Instant::now();
+
+        // A dying daemon runs nothing more: requests queued behind the
+        // shutdown on the manager lock are refused, so the client retries
+        // them on a fresh daemon. Shutdown itself stays idempotent.
+        if self.shutting_down && !matches!(req, Request::Shutdown) {
+            return Response::Error {
+                message: SHUTTING_DOWN.into(),
+            };
+        }
 
         match req {
             Request::Run {
@@ -163,7 +172,7 @@ impl SessionManager {
         // silently vanish with the process.
         if self.shutting_down {
             return Response::Error {
-                message: "Daemon is shutting down — retry to get a fresh daemon".into(),
+                message: SHUTTING_DOWN.into(),
             };
         }
         if let Err(message) = size.validate() {
@@ -1022,7 +1031,7 @@ fn interpolate_path(c1: u16, r1: u16, c2: u16, r2: u16) -> Vec<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::protocol::{MouseButton, ScrollDir};
+    use crate::daemon::protocol::{is_shutting_down, MouseButton, ScrollDir};
 
     #[tokio::test]
     async fn version_and_shutdown_if_idle() {
@@ -1064,6 +1073,15 @@ mod tests {
             Response::Ok
         ));
         assert!(mgr.shutting_down);
+        // Only the first is granted; everything after is refused, so a
+        // client retries on a fresh daemon. Shutdown stays idempotent.
+        for req in [Request::ShutdownIfIdle, Request::Version, Request::List] {
+            match mgr.handle(req).await {
+                Response::Error { message } => assert!(is_shutting_down(&message)),
+                other => panic!("expected SHUTTING_DOWN, got {other:?}"),
+            }
+        }
+        assert!(matches!(mgr.handle(Request::Shutdown).await, Response::Ok));
     }
 
     #[tokio::test]

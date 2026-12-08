@@ -67,7 +67,7 @@ async fn restart_stale_daemon(installed: &str) {
         return;
     }
     match server::reconcile_daemon_version(installed).await {
-        Ok(DaemonVersion::Current) => {}
+        Ok(DaemonVersion::Current | DaemonVersion::NotOlder | DaemonVersion::Gone) => {}
         Ok(DaemonVersion::Stopped { was }) => println!(
             "Stopped the idle daemon ({}); the next tu command starts tu {installed}.",
             server::describe_version(&was)

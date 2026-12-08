@@ -41,6 +41,16 @@ impl Default for TermSize {
     }
 }
 
+/// The error every request gets from a daemon that is shutting down (except
+/// `Shutdown`): the request did not run, so a client can safely retry it on a
+/// fresh daemon (see [`is_shutting_down`]).
+pub const SHUTTING_DOWN: &str = "Daemon is shutting down — retry to get a fresh daemon";
+
+/// Whether a daemon error is [`SHUTTING_DOWN`].
+pub fn is_shutting_down(message: &str) -> bool {
+    message.starts_with("Daemon is shutting down")
+}
+
 /// Requests from CLI → Daemon.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -117,7 +127,8 @@ pub enum Request {
     Version,
     /// Shut down only if no session is running: [`Response::Ok`] (shutting
     /// down) or [`Response::Busy`]. Decided under the manager lock, so no
-    /// session can slip in between the check and the shutdown.
+    /// session can slip in between the check and the shutdown. Only the
+    /// first one is granted; later ones get [`SHUTTING_DOWN`].
     ShutdownIfIdle,
 }
 
