@@ -390,7 +390,11 @@ fn braille(image: &mut RgbaImage, cp: u32, cell: CellRect, fg: Rgba<u8>) {
     }
     let (w, h) = ((cell.x1 - cell.x0) as f32, (cell.bottom - cell.top) as f32);
     let pitch = (w / 2.0).min(h / 4.0);
-    let size = ((pitch * 0.6).round() as i32).max(1);
+    // Always leave at least a pixel between neighbours (a 5 px cell has a
+    // 2.5 px pitch: 2 px dots would touch across the cell edge).
+    let size = ((pitch * 0.6).round() as i32)
+        .min(pitch.floor() as i32 - 1)
+        .max(1);
     // Top-left of each dot, cell-local, snapped to whole pixels.
     let dots = BRAILLE_DOTS
         .iter()
@@ -723,25 +727,27 @@ mod tests {
 
     #[test]
     fn braille_dots_stay_apart_in_small_cells() {
-        // At the default 14 px a cell is 6x17: dots in a row must not merge
-        // into a bar (#35 review). Two ⣿ side by side: along a dot row, a
-        // dark pixel separates every pair of neighbouring dots.
-        let (w, h) = (6, 17);
-        let mut img = canvas(2 * w as u32, h as u32);
-        for k in 0..2 {
-            let cell = CellRect {
-                x0: k * w,
-                x1: (k + 1) * w,
-                top: 0,
-                bottom: h,
-            };
-            draw(&mut img, '⣿', cell, WHITE, 1);
+        // At the default 14 px a cell is 6x17, at 10-12 px 5x13: dots in a
+        // row must not merge into a bar (#35 review), within a cell or across
+        // its edge. Two ⣿ side by side: along a dot row, a dark pixel
+        // separates every pair of neighbouring dots.
+        for (w, h) in [(6, 17), (5, 13), (9, 24)] {
+            let mut img = canvas(2 * w as u32, h as u32);
+            for k in 0..2 {
+                let cell = CellRect {
+                    x0: k * w,
+                    x1: (k + 1) * w,
+                    top: 0,
+                    bottom: h,
+                };
+                draw(&mut img, '⣿', cell, WHITE, 1);
+            }
+            let y = (0..h as u32).find(|&y| img.get_pixel(1, y)[0] > 0).unwrap();
+            let row: Vec<bool> = (0..2 * w as u32)
+                .map(|x| img.get_pixel(x, y)[0] > 0)
+                .collect();
+            let runs = row.windows(2).filter(|p| !p[0] && p[1]).count() + usize::from(row[0]);
+            assert_eq!(runs, 4, "{w}x{h}: dots merged along a row: {row:?}");
         }
-        let y = (0..h as u32).find(|&y| img.get_pixel(1, y)[0] > 0).unwrap();
-        let row: Vec<bool> = (0..2 * w as u32)
-            .map(|x| img.get_pixel(x, y)[0] > 0)
-            .collect();
-        let runs = row.windows(2).filter(|p| !p[0] && p[1]).count() + usize::from(row[0]);
-        assert_eq!(runs, 4, "dots merged along a row: {row:?}");
     }
 }
