@@ -1,15 +1,17 @@
-//! Box drawing (U+2500–U+257F) and block elements (U+2580–U+259F) drawn as
-//! shapes on the exact cell rectangle, the way terminals (Alacritty, kitty,
-//! WezTerm, foot) do, instead of with font glyphs. Font glyphs for these stop
+//! Box drawing (U+2500–U+257F), block elements (U+2580–U+259F) and Braille
+//! patterns (U+2800–U+28FF) drawn as shapes on the exact cell rectangle, the
+//! way terminals (Alacritty, kitty, WezTerm, foot) do, instead of with font
+//! glyphs. Font glyphs for these stop
 //! short of a cell: JetBrains Mono's █ is one font size tall in a row of
 //! 1.2× that, and its │ falls a pixel short, so bars, borders and shading
-//! would show seams.
+//! would show seams. A font's Braille dots sit inside its em box, so stacked
+//! Braille cells (graphs) would show a wider gap every four dot rows.
 //!
 //! Lines are snapped to the pixel grid so they join across cells; arcs and
 //! diagonals are antialiased with tiny-skia.
 
 use image::{Pixel, Rgba, RgbaImage};
-use tiny_skia::{LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 /// Pixel bounds of one cell: columns `[x0, x1)`, rows `[top, bottom)`.
 #[derive(Clone, Copy, Debug)]
@@ -56,7 +58,7 @@ const ARMS: [u8; 128] = [
 
 /// Whether `c` is drawn here rather than from a font.
 pub fn handles(c: char) -> bool {
-    ('\u{2500}'..='\u{259F}').contains(&c)
+    ('\u{2500}'..='\u{259F}').contains(&c) || ('\u{2800}'..='\u{28FF}').contains(&c)
 }
 
 /// Draw `c` (see [`handles`]) filling `cell` in `fg`. `light` is the light
@@ -65,6 +67,10 @@ pub fn handles(c: char) -> bool {
 pub fn draw(image: &mut RgbaImage, c: char, cell: CellRect, fg: Rgba<u8>, light: i32) {
     let cp = c as u32;
     let light = light.max(1);
+    if (0x2800..=0x28FF).contains(&cp) {
+        braille(image, cp, cell, fg);
+        return;
+    }
     if (0x2580..=0x259F).contains(&cp) {
         block(image, cp, cell, fg);
         return;
@@ -232,12 +238,31 @@ fn dashes(
     }
 }
 
+/// How [`paint_path`] paints its path.
+enum Ink {
+    /// Stroked at this width, butt caps.
+    Stroke(f32),
+    Fill,
+}
+
 /// Stroke a path (cell-local pixel coordinates) antialiased, and blend it in.
 fn stroke(
     image: &mut RgbaImage,
     cell: CellRect,
     fg: Rgba<u8>,
     width: f32,
+    build: impl FnOnce(&mut PathBuilder),
+) {
+    paint_path(image, cell, fg, Ink::Stroke(width), build);
+}
+
+/// Paint a path (cell-local pixel coordinates) antialiased into a pixmap the
+/// size of the cell, and blend that in.
+fn paint_path(
+    image: &mut RgbaImage,
+    cell: CellRect,
+    fg: Rgba<u8>,
+    ink: Ink,
     build: impl FnOnce(&mut PathBuilder),
 ) {
     let (w, h) = (cell.x1 - cell.x0, cell.bottom - cell.top);
@@ -259,12 +284,25 @@ fn stroke(
     };
     let mut paint = Paint::default();
     paint.set_color_rgba8(fg[0], fg[1], fg[2], fg[3]);
-    let stroke = Stroke {
-        width,
-        line_cap: LineCap::Butt,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    match ink {
+        Ink::Stroke(width) => {
+            let stroke = Stroke {
+                width,
+                line_cap: LineCap::Butt,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        Ink::Fill => {
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
     blend_pixmap(image, &pixmap, cell.x0, cell.top);
 }
 
@@ -332,6 +370,39 @@ fn diagonal(image: &mut RgbaImage, cp: u32, cell: CellRect, fg: Rgba<u8>, light:
         if cp != 0x2571 {
             pb.move_to(0.0, 0.0); // ╲ upper left to lower right
             pb.line_to(w, h);
+        }
+    });
+}
+
+/// Braille patterns: round, antialiased dots on an even 2x4 grid over the
+/// whole cell. Dot column `c` is centred at (2c+1)/4 of the width and dot
+/// row `r` at (2r+1)/8 of the height, so dots are spaced alike inside a cell
+/// and across cell edges, and a graph of stacked cells has no stripes.
+fn braille(image: &mut RgbaImage, cp: u32, cell: CellRect, fg: Rgba<u8>) {
+    let bits = cp - 0x2800;
+    if bits == 0 {
+        return;
+    }
+    let (w, h) = ((cell.x1 - cell.x0) as f32, (cell.bottom - cell.top) as f32);
+    // Dots 1-3 and 7 are the left column (rows 0-3), dots 4-6 and 8 the right.
+    const DOTS: [(u32, u32); 8] = [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (0, 3),
+        (1, 3),
+    ];
+    let radius = (w / 4.0).min(h / 8.0) * 0.8;
+    paint_path(image, cell, fg, Ink::Fill, |pb| {
+        for (bit, (col, row)) in DOTS.iter().enumerate() {
+            if bits & (1 << bit) != 0 {
+                let x = w * (2 * col + 1) as f32 / 4.0;
+                let y = h * (2 * row + 1) as f32 / 8.0;
+                pb.push_circle(x, y, radius);
+            }
         }
     });
 }
@@ -548,5 +619,86 @@ mod tests {
                 assert_ne!(img.get_pixel(x, y), &WHITE, "spill at ({x},{y})");
             }
         }
+    }
+
+    /// Rows (y) of `img` with ink in column x, grouped into runs: the
+    /// centre of each run.
+    fn run_centres(img: &RgbaImage, x: u32) -> Vec<f32> {
+        let mut out = Vec::new();
+        let mut start = None;
+        for y in 0..=img.height() {
+            let lit = y < img.height() && img.get_pixel(x, y)[0] > 100;
+            match (lit, start) {
+                (true, None) => start = Some(y),
+                (false, Some(s)) => {
+                    out.push((s + y - 1) as f32 / 2.0);
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn braille_dots_are_evenly_spaced_across_stacked_cells() {
+        // Two ⣿ cells stacked (a braille graph): the 8 dot rows are spaced
+        // alike inside each cell and across the cell edge (#34 videos: a
+        // font's braille left a wider gap every 4 dot rows: stripes).
+        let (w, h) = (9, 24);
+        let mut img = canvas(w as u32, 2 * h as u32);
+        for row in 0..2 {
+            let cell = CellRect {
+                x0: 0,
+                x1: w,
+                top: row * h,
+                bottom: (row + 1) * h,
+            };
+            draw(&mut img, '⣿', cell, WHITE, 1);
+        }
+        let centres = run_centres(&img, (w / 4) as u32);
+        assert_eq!(centres.len(), 8, "{centres:?}");
+        let gaps: Vec<f32> = centres.windows(2).map(|p| p[1] - p[0]).collect();
+        let expected = h as f32 / 4.0;
+        for g in &gaps {
+            assert!((g - expected).abs() <= 1.0, "uneven dot rows {gaps:?}");
+        }
+    }
+
+    #[test]
+    fn braille_dots_map_to_their_positions() {
+        let cell = CellRect {
+            x0: 0,
+            x1: 10,
+            top: 0,
+            bottom: 24,
+        };
+        // (char, lit quadrant: left column?, top half?)
+        for (c, left, top) in [
+            ('⠁', true, true),
+            ('⠈', false, true),
+            ('⡀', true, false),
+            ('⢀', false, false),
+        ] {
+            let mut img = canvas(10, 24);
+            draw(&mut img, c, cell, WHITE, 1);
+            let ink = |x0: u32, x1: u32, y0: u32, y1: u32| {
+                (y0..y1)
+                    .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                    .filter(|&(x, y)| img.get_pixel(x, y)[0] > 0)
+                    .count()
+            };
+            let (xs, ys) = (
+                if left { (0, 5) } else { (5, 10) },
+                if top { (0, 6) } else { (18, 24) },
+            );
+            let here = ink(xs.0, xs.1, ys.0, ys.1);
+            assert!(here > 0, "{c} not drawn where expected");
+            assert_eq!(ink(0, 10, 0, 24), here, "{c} drawn elsewhere too");
+        }
+        // The blank pattern draws nothing.
+        let mut img = canvas(10, 24);
+        draw(&mut img, '\u{2800}', cell, WHITE, 1);
+        assert!(img.pixels().all(|p| p[0] == 0));
     }
 }

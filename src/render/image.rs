@@ -1440,4 +1440,46 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn stacked_braille_has_no_stripes() {
+        // A braille graph is ⣿ cells stacked: through the whole renderer the
+        // dot rows must be evenly spaced across cell edges (a font's braille
+        // left a wider black gap every 4 dot rows).
+        for size in [14.0, 20.0, 28.0] {
+            let mut parser = crate::emu::Parser::new(3, 2, 0);
+            parser.process("⣿\r\n⣿\r\n⣿".as_bytes());
+            let img = Screenshot::new(ScreenSnapshot::from_vt100(parser.screen()))
+                .font_size(size)
+                .render()
+                .unwrap();
+            let fonts = FontSet::embedded();
+            let f = &fonts.regular().font;
+            use ab_glyph::{Font, ScaleFont};
+            let cw = super::whole(f.as_scaled(size).h_advance(f.glyph_id('M'))) as u32;
+            let lh = super::whole(size * 1.2) as f32;
+            let x = cw / 4; // centre of the left dot column
+            let mut centres = Vec::new();
+            let mut start = None;
+            for y in 0..=img.height() {
+                let lit = y < img.height() && img.get_pixel(x, y).0[0] > 100;
+                match (lit, start) {
+                    (true, None) => start = Some(y),
+                    (false, Some(s)) => {
+                        centres.push((s + y - 1) as f32 / 2.0);
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(centres.len(), 12, "{size}px: {centres:?}");
+            let gaps: Vec<f32> = centres.windows(2).map(|p| p[1] - p[0]).collect();
+            for g in &gaps {
+                assert!(
+                    (g - lh / 4.0).abs() <= 1.0,
+                    "{size}px: uneven dot rows {gaps:?}"
+                );
+            }
+        }
+    }
 }
