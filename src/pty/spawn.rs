@@ -128,10 +128,18 @@ pub fn spawn(
         })
         .collect();
     env_upsert(&mut child_env, "TERM", OsStr::new(term));
-    // Advertise 24-bit color: tu renders truecolor faithfully, so tell child
-    // apps that gate emission on $COLORTERM to emit it. Applied before the
-    // caller's --env overrides so `--env COLORTERM=...` can still override it.
-    env_upsert(&mut child_env, "COLORTERM", OsStr::new("truecolor"));
+    // Respect the effective TERM, including the last explicit TERM override.
+    // Apply the color default before --env so explicit COLORTERM still wins.
+    let effective_term = env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "TERM")
+        .map_or(term, |(_, value)| value.as_str());
+    if matches!(effective_term, "dumb" | "vt100") {
+        child_env.retain(|(key, _)| key.as_os_str() != OsStr::new("COLORTERM"));
+    } else {
+        env_upsert(&mut child_env, "COLORTERM", OsStr::new("truecolor"));
+    }
     for (key, value) in env {
         env_upsert(&mut child_env, key, OsStr::new(value));
     }
@@ -256,19 +264,19 @@ mod tests {
     /// reports EIO after the child exits, BSDs may discard late output), and
     /// the deadline makes a wedged child fail this test instead of hanging
     /// the whole `cargo test` run.
-    fn colorterm_seen_by_child(env: &[(String, String)]) -> String {
+    fn colorterm_seen_by_child(term: &str, env: &[(String, String)]) -> String {
         let size = TermSize { cols: 80, rows: 24 };
         // "sh" without a slash also exercises the pre-fork PATH resolution.
         let proc = spawn(
             "sh",
             &[
                 "-c".to_string(),
-                r#"printf '<%s>EOT' "$COLORTERM""#.to_string(),
+                r#"printf '<%s>EOT' "${COLORTERM-unset}""#.to_string(),
             ],
             &size,
             env,
             None,
-            "xterm-256color",
+            term,
             false,
         )
         .unwrap();
@@ -312,11 +320,11 @@ mod tests {
         // the parent side: once with COLORTERM absent, once with a
         // conflicting inherited value that must be replaced.
         std::env::remove_var("COLORTERM");
-        let seen = colorterm_seen_by_child(&[]);
+        let seen = colorterm_seen_by_child("xterm-256color", &[]);
         assert!(seen.contains("<truecolor>"), "child saw: {seen:?}");
 
         std::env::set_var("COLORTERM", "256color");
-        let seen = colorterm_seen_by_child(&[]);
+        let seen = colorterm_seen_by_child("xterm-256color", &[]);
         std::env::remove_var("COLORTERM");
         assert!(seen.contains("<truecolor>"), "child saw: {seen:?}");
     }
@@ -340,9 +348,31 @@ mod tests {
     }
 
     #[test]
+    fn low_color_term_does_not_advertise_colorterm() {
+        for term in ["dumb", "vt100"] {
+            let seen = colorterm_seen_by_child(term, &[]);
+            assert!(seen.contains("<unset>"), "{term} child saw: {seen:?}");
+        }
+    }
+
+    #[test]
+    fn term_override_sets_effective_color_default() {
+        let env = vec![("TERM".to_string(), "dumb".to_string())];
+        let seen = colorterm_seen_by_child("xterm-256color", &env);
+        assert!(seen.contains("<unset>"), "child saw: {seen:?}");
+    }
+
+    #[test]
+    fn explicit_colorterm_overrides_low_color_default() {
+        let env = vec![("COLORTERM".to_string(), "24bit".to_string())];
+        let seen = colorterm_seen_by_child("vt100", &env);
+        assert!(seen.contains("<24bit>"), "child saw: {seen:?}");
+    }
+
+    #[test]
     fn explicit_env_overrides_colorterm() {
         let env = vec![("COLORTERM".to_string(), "24bit".to_string())];
-        let seen = colorterm_seen_by_child(&env);
+        let seen = colorterm_seen_by_child("xterm-256color", &env);
         assert!(seen.contains("<24bit>"), "child saw: {seen:?}");
     }
 }
