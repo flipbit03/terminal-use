@@ -131,7 +131,9 @@ flowchart LR
 
 - **Terminal size**: 120x40
 - **TERM**: `xterm-256color`
-- **COLORTERM**: `truecolor` (advertises 24-bit color; override with `--env COLORTERM=...`)
+- **COLORTERM**: `truecolor` (advertises 24-bit color). For `TERM=dumb` or
+  `TERM=vt100` it is left unset, even if inherited. An explicit
+  `--env COLORTERM=...` overrides either default.
 - **Session name**: `default` (unless `--name` specified)
 - **Output**: Human-readable if TTY, JSON for the agent (non-interactive terminal)
 
